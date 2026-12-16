@@ -5,6 +5,7 @@ use crate::{
         admin::{
             libraries::LibraryAdministration,
             servers::{ServerAdministration, ServerCredentials},
+            users::UserAdministration,
         },
         client_sessions::{access::MediaAccess, SessionOperations},
         syncplay::SyncPlayOperations,
@@ -43,7 +44,10 @@ pub(super) fn adapter_state(
     virtual_library_service: Arc<VirtualLibraryService>,
 ) -> AppState {
     let credentials = config.admin_credentials();
-    let adapter_paths = AdapterPaths::new(&config.startup_config());
+    let startup = config.startup_config();
+    let adapter_paths = AdapterPaths::new(&startup);
+    let catalog_cache = startup.catalog_cache;
+    let catalog_disk = paths.data.join("cache").join("catalog");
     let url_prefix = adapter_paths.url_prefix();
     let config = Arc::new(tokio::sync::RwLock::new(config));
     let settings = SettingsView::new(config.clone());
@@ -78,11 +82,20 @@ pub(super) fn adapter_state(
     ));
     let syncplay = Arc::new(SyncPlayService::with_connections(connections));
     let quick_connect = QuickConnectStorage::new();
-    let catalog_snapshots = Arc::new(application::catalog::snapshots::CatalogSnapshots::default());
+    let catalog_snapshots = Arc::new(
+        application::catalog::snapshots::CatalogSnapshots::new(catalog_cache)
+            .with_change_tracking()
+            .with_disk(catalog_disk),
+    );
     let media_access = MediaAccess::new(
         user_authorization.clone(),
         media_storage.clone(),
         selection.clone(),
+    );
+    let mapping_authenticator = MappingAuthenticator::new(
+        user_authorization.clone(),
+        clients.api.clone(),
+        credentials.password(),
     );
     let session_operations = SessionOperations::new(
         user_authorization.clone(),
@@ -90,13 +103,9 @@ pub(super) fn adapter_state(
         syncplay.clone(),
         settings.clone(),
         media_access.clone(),
+        mapping_authenticator.clone(),
     );
     let syncplay_operations = SyncPlayOperations::new(syncplay, media_access);
-    let mapping_authenticator = MappingAuthenticator::new(
-        user_authorization.clone(),
-        clients.api.clone(),
-        credentials.password(),
-    );
     let authentication = application::accounts::AuthenticationService {
         user_authorization: user_authorization.clone(),
         server_storage: server_storage.clone(),
@@ -104,8 +113,13 @@ pub(super) fn adapter_state(
         client_sessions: client_sessions.clone(),
         mapping_authenticator: mapping_authenticator.clone(),
     };
+    let library_views = crate::application::library_views::LibraryViews::new(
+        catalog_snapshots.clone(),
+        virtual_library_service.clone(),
+        user_authorization.clone(),
+        mapping_authenticator.clone(),
+    );
     let management = ManagementState {
-        reqwest_client: clients.api.clone(),
         user_authorization: user_authorization.clone(),
         server_storage: server_storage.clone(),
         virtual_library_service: virtual_library_service.clone(),
@@ -129,15 +143,22 @@ pub(super) fn adapter_state(
             playback_registry.clone(),
             catalog_snapshots.clone(),
         ),
+        library_views: library_views.clone(),
         library_administration: LibraryAdministration::new(
             server_storage.clone(),
             user_authorization.clone(),
             virtual_library_service.clone(),
-            mapping_authenticator.clone(),
+            library_views,
             (&credentials.password()).into(),
             clients.api.clone(),
         ),
-        mapping_authenticator,
+        user_administration: UserAdministration::new(
+            server_storage.clone(),
+            user_authorization.clone(),
+            (&credentials.password()).into(),
+            clients.api.clone(),
+        ),
+        mapping_authenticator: mapping_authenticator.clone(),
         credentials,
     };
     let settings_state = SettingsState {
@@ -145,21 +166,25 @@ pub(super) fn adapter_state(
         configuration,
         paths: adapter_paths,
     };
-    let media = application::media_services::MediaServices {
-        reqwest_client: clients.api,
-        streaming_reqwest_client: clients.streaming,
-        user_authorization,
-        server_storage,
-        media_storage,
-        virtual_library_service,
-        playback_registry,
-        config: settings,
-        url_selection: selection,
-        translation,
-        client_sessions,
-        catalog_snapshots,
-        url_prefix,
-    };
+    let media: application::media_services::MediaServices =
+        application::media_services::MediaServiceHandles {
+            mapping_authenticator,
+            reqwest_client: clients.api,
+            streaming_reqwest_client: clients.streaming,
+            user_authorization,
+            server_storage,
+            media_storage,
+            virtual_library_service,
+            playback_registry,
+            config: settings,
+            url_selection: selection,
+            translation,
+            client_sessions,
+            catalog_snapshots,
+            version_hints: Arc::new(crate::media::version_preference::VersionHints::new()),
+            url_prefix,
+        }
+        .into();
     AppState::new(
         media,
         session_operations,

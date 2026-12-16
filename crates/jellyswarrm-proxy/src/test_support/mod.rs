@@ -2,6 +2,7 @@
 //! nor AppState; HTTP fixtures explicitly opt into adapter construction.
 use std::sync::Arc;
 pub(crate) mod adapters;
+pub(crate) mod alloc;
 use crate::{
     application::{self, media_services::MediaServices},
     auth::UserAuthorizationService,
@@ -52,6 +53,11 @@ impl MediaFixture {
         let user_authorization = Arc::new(authorization);
         let playback_registry = Arc::new(PlaybackRegistry::new());
         let url_prefix = config.url_prefix.as_ref().map(ToString::to_string);
+        let mapping_authenticator = crate::auth::mapping_authentication::MappingAuthenticator::new(
+            user_authorization.clone(),
+            reqwest::Client::new(),
+            config.password.clone(),
+        );
         let config = Arc::new(tokio::sync::RwLock::new(config));
         let settings = SettingsView::new(config.clone());
         let translation = Arc::new(ProxyProcessors::new(
@@ -76,7 +82,8 @@ impl MediaFixture {
             server_storage.clone(),
             virtual_library_service.clone(),
         );
-        let services = MediaServices {
+        let services = MediaServices::from(application::media_services::MediaServiceHandles {
+            mapping_authenticator,
             reqwest_client: reqwest::Client::new(),
             streaming_reqwest_client: reqwest::Client::new(),
             user_authorization,
@@ -91,8 +98,9 @@ impl MediaFixture {
             catalog_snapshots: Arc::new(
                 application::catalog::snapshots::CatalogSnapshots::default(),
             ),
+            version_hints: Arc::new(crate::media::version_preference::VersionHints::new()),
             url_prefix,
-        };
+        });
         Self { services, config }
     }
     pub(crate) async fn authentication_service(

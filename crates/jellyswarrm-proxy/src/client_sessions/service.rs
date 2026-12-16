@@ -6,7 +6,7 @@ use crate::domain::user_id::UserId;
 use crate::{auth::service::LocalUser, protocol::device::Device};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -20,7 +20,8 @@ pub(crate) struct ClientSession {
     pub(crate) user_id: UserId,
     pub(crate) user_name: String,
     pub(crate) device: Device,
-    pub(super) token: String,
+    pub(crate) login_id: Option<i64>,
+    pub(crate) credential_hash: [u8; 32],
     pub(crate) capabilities: Capabilities,
     pub(crate) last_activity: DateTime<Utc>,
     pub(crate) play_state: Value,
@@ -39,11 +40,6 @@ struct EpisodeServerPreference {
 }
 
 impl ClientSession {
-    /// Used only by application revocation checks and credential-scoped metadata.
-    pub(crate) fn token(&self) -> &str {
-        &self.token
-    }
-
     pub(crate) fn dto(&self, server_id: &str, connections: &ConnectionHub) -> Value {
         let connected = connections.is_connected(&self.id);
         let controllable = connected && self.capabilities.supports_media_control;
@@ -69,7 +65,105 @@ impl ClientSession {
 pub(crate) struct ClientSessionService {
     entries: RwLock<HashMap<String, ClientSession>>,
     pub(crate) connections: ConnectionHub,
-    media_metadata: moka::future::Cache<(String, String), Value>,
+    /// With the time each entry was stored, so unchanged entries that are
+    /// still fresh are not written again (see [`Self::cache_media_response`]).
+    media_metadata: moka::future::Cache<([u8; 32], String), (Instant, Arc<Value>)>,
+    /// Cached listing pages whose items went into `media_metadata` recently,
+    /// by credential and page (see [`Self::first_page_serving`]).
+    served_pages: moka::sync::Cache<([u8; 32], PageId), ()>,
+}
+
+/// A range of a snapshot at a particular version of the shared items.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PageId {
+    pub(crate) snapshot: u64,
+    pub(crate) revision: u64,
+    pub(crate) start: usize,
+    pub(crate) limit: Option<usize>,
+}
+
+/// How long served item metadata stays available to remote controls.
+const METADATA_LIFETIME: std::time::Duration = std::time::Duration::from_secs(1800);
+/// An unchanged entry younger than this is not stored again. Well within
+/// [`METADATA_LIFETIME`], so items still being served never expire.
+const METADATA_REFRESH: std::time::Duration = std::time::Duration::from_secs(300);
+/// Entries kept, and entries taken from one response.
+const METADATA_ENTRIES: u64 = 2048;
+/// Larger entries are not kept.
+const METADATA_MAX_BYTES: usize = 16 * 1024;
+/// The public display fields kept for an item.
+const METADATA_FIELDS: [&str; 17] = [
+    "Id",
+    "Name",
+    "Type",
+    "MediaType",
+    "RunTimeTicks",
+    "IndexNumber",
+    "ParentIndexNumber",
+    "SeriesName",
+    "SeriesId",
+    "Album",
+    "Artists",
+    "ImageTags",
+    "PrimaryImageAspectRatio",
+    "ParentThumbItemId",
+    "ParentThumbImageTag",
+    "SeriesPrimaryImageTag",
+    "IsFolder",
+];
+
+/// The ID and display metadata of a JSON object that describes an item:
+/// one with an `Id`, a `Name` and a `Type` or `MediaType`.
+fn item_metadata(object: &serde_json::Map<String, Value>) -> Option<(&str, Value)> {
+    let id = object.get("Id")?.as_str()?;
+    object.get("Name")?.as_str()?;
+    if !object.contains_key("Type") && !object.contains_key("MediaType") {
+        return None;
+    }
+    // fork(session-metadata): media sources share their item's ID but
+    // carry the file name; caching them would replace the item.
+    if object.contains_key("Protocol") {
+        return None;
+    }
+    let metadata = METADATA_FIELDS
+        .iter()
+        .filter_map(|&key| Some((key.to_owned(), object.get(key)?.clone())))
+        .collect();
+    Some((id, Value::Object(metadata)))
+}
+
+/// The serialized size of `value`, or more: strings count their escapes and
+/// numbers their longest form. Used to bound entries without serializing them.
+fn json_size_estimate(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 24,
+        Value::String(text) => string_size_estimate(text),
+        Value::Array(items) => {
+            2 + items
+                .iter()
+                .map(|item| json_size_estimate(item) + 1)
+                .sum::<usize>()
+        }
+        Value::Object(fields) => {
+            2 + fields
+                .iter()
+                .map(|(key, value)| string_size_estimate(key) + 2 + json_size_estimate(value))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn string_size_estimate(text: &str) -> usize {
+    2 + text
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
 }
 
 impl ClientSessionService {
@@ -78,8 +172,12 @@ impl ClientSessionService {
             entries: RwLock::new(HashMap::new()),
             connections,
             media_metadata: moka::future::Cache::builder()
-                .max_capacity(2048)
-                .time_to_live(std::time::Duration::from_secs(1800))
+                .max_capacity(METADATA_ENTRIES)
+                .time_to_live(METADATA_LIFETIME)
+                .build(),
+            served_pages: moka::sync::Cache::builder()
+                .max_capacity(16 * 1024)
+                .time_to_live(METADATA_REFRESH)
                 .build(),
         }
     }
@@ -87,70 +185,79 @@ impl ClientSessionService {
     /// Remember only public display fields from already-served media responses.
     /// Remote controls must not fetch metadata from an upstream on their own.
     pub(crate) async fn cache_media_response(&self, token: &str, payload: &Value) {
+        let credential_hash = Self::credential_hash(token);
         let mut pending = vec![payload];
         let mut retained = 0;
         while let Some(value) = pending.pop() {
             match value {
                 Value::Array(items) => pending.extend(items),
                 Value::Object(object) => {
-                    if let (Some(id), Some(_)) = (
-                        object.get("Id").and_then(Value::as_str),
-                        object.get("Name").and_then(Value::as_str),
-                    ) {
-                        // fork(session-metadata): media sources share their item's ID but
-                        // carry the file name; caching them would replace the item.
-                        let media_source = object.contains_key("Protocol"); // fork(session-metadata)
-                        if !media_source // fork(session-metadata)
-                            && (object.contains_key("Type") || object.contains_key("MediaType"))
-                        {
-                            let mut metadata = serde_json::Map::new();
-                            for key in [
-                                "Id",
-                                "Name",
-                                "Type",
-                                "MediaType",
-                                "RunTimeTicks",
-                                "IndexNumber",
-                                "ParentIndexNumber",
-                                "SeriesName",
-                                "SeriesId",
-                                "Album",
-                                "Artists",
-                                "ImageTags",
-                                "PrimaryImageAspectRatio",
-                                "ParentThumbItemId",
-                                "ParentThumbImageTag",
-                                "SeriesPrimaryImageTag",
-                                "IsFolder",
-                            ] {
-                                if let Some(value) = object.get(key) {
-                                    metadata.insert(key.into(), value.clone());
-                                }
-                            }
-                            let metadata = Value::Object(metadata);
-                            if metadata.to_string().len() <= 16 * 1024 {
-                                self.media_metadata
-                                    .insert((token.to_string(), normalize_media_id(id)), metadata) // fork(session-metadata)
-                                    .await;
-                                retained += 1;
-                            }
+                    if let Some((id, metadata)) = item_metadata(object) {
+                        if json_size_estimate(&metadata) <= METADATA_MAX_BYTES {
+                            self.store_metadata(
+                                (credential_hash, normalize_media_id(id)),
+                                metadata,
+                            ) // fork(session-metadata)
+                            .await;
+                            retained += 1;
                         }
                     }
                     pending.extend(object.values());
                 }
                 _ => {}
             }
-            if retained >= 2048 {
+            if retained >= METADATA_ENTRIES {
                 break;
             }
         }
     }
 
-    /// Clients send IDs dashed or undashed; both find the same entry.
-    pub(crate) async fn media_metadata(&self, token: &str, item_id: &str) -> Option<Value> {
-        self.media_metadata
-            .get(&(token.to_string(), normalize_media_id(item_id))) // fork(session-metadata)
+    /// Store an entry unless the same one was stored recently: listings
+    /// repeat the same items on every page view, and writing is the costly part.
+    async fn store_metadata(&self, key: ([u8; 32], String), metadata: Value) {
+        let fresh = self
+            .media_metadata
+            .get(&key)
             .await
+            .is_some_and(|(stored_at, known)| {
+                stored_at.elapsed() < METADATA_REFRESH && *known == metadata
+            });
+        if !fresh {
+            self.media_metadata
+                .insert(key, (Instant::now(), Arc::new(metadata)))
+                .await;
+        }
+    }
+
+    /// True the first time within [`METADATA_REFRESH`] that `page`, a
+    /// snapshot and range, is served to `token`. Serving it again soon after
+    /// would store the same entries, so callers skip
+    /// [`Self::cache_media_response`] when this is false.
+    pub(crate) fn first_page_serving(&self, token: &str, page: PageId) -> bool {
+        self.served_pages
+            .entry((Self::credential_hash(token), page))
+            .or_insert(())
+            .is_fresh()
+    }
+
+    pub(crate) fn credential_hash(token: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(token.as_bytes()).into()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn media_metadata(&self, token: &str, item_id: &str) -> Option<Value> {
+        self.metadata_for_hash(Self::credential_hash(token), item_id)
+            .await
+    }
+    pub(crate) async fn metadata_for_hash(&self, hash: [u8; 32], item_id: &str) -> Option<Value> {
+        self.media_metadata
+            .get(&(hash, normalize_media_id(item_id))) // fork(session-metadata): clients send IDs dashed or undashed
+            .await
+            .map(|(_, metadata)| Value::clone(&metadata))
+    }
+    pub(crate) async fn players(&self) -> Vec<ClientSession> {
+        self.entries.read().await.values().cloned().collect()
     }
 
     pub(crate) async fn ensure(
@@ -165,10 +272,13 @@ impl ClientSessionService {
             self.connections.is_connected(id)
                 || now - entry.last_activity < Duration::seconds(SESSION_TTL_SECONDS)
         });
+        let hash = Self::credential_hash(token);
         let device_id = device.map(|d| d.device_id.as_str()).unwrap_or("");
         let candidates: Vec<_> = entries
             .values()
-            .filter(|s| s.user_id == user.id && s.token == token && s.device.device_id == device_id)
+            .filter(|s| {
+                s.user_id == user.id && s.credential_hash == hash && s.device.device_id == device_id
+            })
             .collect();
         let client = device
             .map(|d| d.client.as_str())
@@ -230,7 +340,8 @@ impl ClientSessionService {
                 id: id.clone(),
                 user_id: user.id.clone(),
                 user_name: user.original_username.clone(),
-                token: token.into(),
+                login_id: user.login_id,
+                credential_hash: hash,
                 device: device.unwrap_or(Device {
                     client: "Unknown".into(),
                     device: "Unknown".into(),
@@ -353,7 +464,8 @@ impl ClientSessionService {
             })
             .and_then(|(_, value)| value.as_str());
         let metadata = if let (Some(item_id), Some(session)) = (reported_id, self.get(id).await) {
-            self.media_metadata(&session.token, item_id).await
+            self.metadata_for_hash(session.credential_hash, item_id)
+                .await
         } else {
             None
         };
@@ -428,7 +540,8 @@ mod tests {
     fn user() -> LocalUser {
         LocalUser {
             id: "user".into(),
-            virtual_key: "secret".into(),
+            login_id: None,
+            fixture_token: "secret".into(),
             original_username: "Alice".into(),
             local_credential: crate::auth::service::LocalCredential::Passwordless,
             created_at: Utc::now(),
@@ -540,6 +653,35 @@ mod tests {
             .last_activity = Utc::now() - Duration::seconds(SESSION_TTL_SECONDS + 1);
         assert_eq!(service.for_user("user").await.len(), 1);
     }
+    #[test]
+    fn a_page_counts_as_first_served_once_per_credential() {
+        let service = ClientSessionService::new(ConnectionHub::default());
+        let page = PageId {
+            snapshot: 1,
+            revision: 0,
+            start: 0,
+            limit: Some(20),
+        };
+        assert!(service.first_page_serving("a", page));
+        assert!(!service.first_page_serving("a", page));
+        assert!(service.first_page_serving("a", PageId { start: 20, ..page }));
+        assert!(service.first_page_serving(
+            "a",
+            PageId {
+                snapshot: 2,
+                ..page
+            }
+        ));
+        assert!(service.first_page_serving(
+            "a",
+            PageId {
+                revision: 1,
+                ..page
+            }
+        ));
+        assert!(service.first_page_serving("b", page));
+    }
+
     #[tokio::test]
     async fn metadata_is_scoped_sanitized_and_late_stops_do_not_clear_new_playback() {
         let service = ClientSessionService::new(ConnectionHub::default());

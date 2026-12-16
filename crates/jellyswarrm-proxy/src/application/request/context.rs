@@ -17,11 +17,13 @@ pub(crate) enum Principal {
     Anonymous,
 }
 
+#[derive(Clone)]
 pub(crate) struct BackendAccessSnapshot {
     /// Usable device sessions; authorization lives separately in access_scope.
     pub(crate) sessions: Option<Vec<(AuthorizationSession, Server)>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct RequestContext {
     identity: CallerIdentity,
     /// Anonymous requests can retain legacy user metadata without authenticating.
@@ -31,6 +33,7 @@ pub(crate) struct RequestContext {
     backends: BackendAccessSnapshot,
 }
 
+#[derive(Clone)]
 enum CallerIdentity {
     Anonymous,
     BackendPassthrough {
@@ -106,41 +109,6 @@ impl RequestContext {
     }
     pub(crate) fn backends(&self) -> &BackendAccessSnapshot {
         &self.backends
-    }
-
-    /// Validate client-owned media selections before any target is built or
-    /// traffic is emitted. Availability checks remain operation-specific.
-    pub(crate) async fn validate_media_ids(
-        &self,
-        url: &url::Url,
-        analysis: Option<&crate::translation::request_analyzer::RequestBodyAnalysisResult>,
-        urls: &super::selection::UrlSelection,
-    ) -> Result<(), super::routing::RoutingError> {
-        use crate::protocol::routes::{MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS};
-        if let Some(scope) = &self.access_scope {
-            for tag in MEDIA_ID_PATH_TAGS {
-                if let Some(id) = crate::protocol::url::contains_id(url, tag) {
-                    urls.validate_media_access(&id.into(), scope).await?;
-                }
-            }
-            for (key, value) in url.query_pairs() {
-                if MEDIA_ID_QUERY_TAGS
-                    .iter()
-                    .any(|tag| key.eq_ignore_ascii_case(tag))
-                {
-                    for id in value.split(',') {
-                        urls.validate_media_access(&id.into(), scope).await?;
-                    }
-                }
-            }
-            if let Some(analysis) = analysis {
-                for id in &analysis.found_ids {
-                    urls.validate_media_access(&id.as_str().into(), scope)
-                        .await?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Resolve exactly the requested owner. Missing availability never changes
@@ -235,7 +203,8 @@ mod tests {
     fn user() -> LocalUser {
         LocalUser {
             id: "viewer".into(),
-            virtual_key: "proxy-token".into(),
+            login_id: None,
+            fixture_token: "proxy-token".into(),
             original_username: "Viewer".into(),
             local_credential: LocalCredential::Passwordless,
             created_at: chrono::Utc::now(),
@@ -255,21 +224,16 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let session = AuthorizationSession {
-            id,
             user_id: "viewer".into(),
-            mapping_id: id,
-            server_url: server.url.to_string(),
             device: Device {
                 client: "Test client".into(),
                 device: "Test device".into(),
                 device_id: format!("device-{id}"),
                 version: "1".into(),
             },
+            upstream_device_id: None,
             jellyfin_token: format!("backend-token-{id}"),
             original_user_id: format!("backend-viewer-{id}"),
-            expires_at: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
         };
         (session, server)
     }

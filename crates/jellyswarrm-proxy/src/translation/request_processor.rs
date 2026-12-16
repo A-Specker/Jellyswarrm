@@ -203,10 +203,10 @@ mod tests {
         };
         let (data, _) = processor_fixture().await;
         let analyzer = RequestAnalyzer::new(
-            data.media_storage,
-            data.server_storage,
-            data.playback_registry,
-            data.user_authorization,
+            data.media_storage.clone(),
+            data.server_storage.clone(),
+            data.playback_registry.clone(),
+            data.user_authorization.clone(),
         );
         let analyzed = analyze_json(&json!([{"ItemId":"nested-item", "MediaSourceId":"nested-source", "PlaySessionId":"nested-session"}]), &analyzer,
             &RequestAnalysisContext { authenticated_user_id: Some("viewer".into()), playback_session_action: Some(PlaybackSessionAction::Refresh) },
@@ -231,30 +231,24 @@ mod tests {
     }
 
     fn test_session() -> AuthorizationSession {
-        let now = chrono::Utc::now();
         AuthorizationSession {
-            id: 1,
             user_id: "proxy-user".into(),
-            mapping_id: 1,
-            server_url: "http://server.example:8096".to_string(),
             device: Device {
                 client: "Test".to_string(),
                 device: "Test Device".to_string(),
                 device_id: "device-id".to_string(),
                 version: "1".to_string(),
             },
+            upstream_device_id: None,
             jellyfin_token: "server-token".to_string(),
             original_user_id: "upstream-user".to_string(),
-            expires_at: None,
-            created_at: now,
-            updated_at: now,
         }
     }
 
     #[tokio::test]
     async fn body_transformation_preserves_media_list_and_user_storage_causes() {
         let (data, pool) = processor_fixture().await;
-        let processors = data.translation;
+        let processors = data.translation.clone();
         let context = RequestProcessingContext {
             server: test_server(),
             session: None,
@@ -440,7 +434,7 @@ mod tests {
             .await
             .unwrap();
         data.user_authorization
-            .store_authorization_session(
+            .bind_fixture_login(
                 &user.id,
                 &server,
                 &test_session().to_authorization(),
@@ -493,7 +487,8 @@ mod tests {
     #[tokio::test]
     async fn user_id_rewrite_marks_request_body_modified() {
         let data = processor_fixture().await.0;
-        let processor = RequestProcessor::new(data.media_storage, data.user_authorization);
+        let processor =
+            RequestProcessor::new(data.media_storage.clone(), data.user_authorization.clone());
         let context = RequestProcessingContext {
             server: test_server(),
             session: Some(test_session()),
@@ -511,8 +506,10 @@ mod tests {
     #[tokio::test]
     async fn missing_media_mapping_is_not_a_database_failure() {
         let (data_context, pool) = processor_fixture().await;
-        let processor =
-            RequestProcessor::new(data_context.media_storage, data_context.user_authorization);
+        let processor = RequestProcessor::new(
+            data_context.media_storage.clone(),
+            data_context.user_authorization.clone(),
+        );
         let context = RequestProcessingContext {
             server: test_server(),
             session: None,
@@ -535,9 +532,18 @@ mod tests {
 
         pool.close().await;
 
+        // Known misses are cached; an ID not looked up before needs the database.
+        let mut payload = json!({ "ItemId": "unseen-id" });
+        let original = payload.clone();
         assert!(matches!(
             processor
-                .upstream_media_id("missing-id", &context.server)
+                .upstream_media_id("unseen-id", &context.server)
+                .await,
+            Err(sqlx::Error::PoolClosed)
+        ));
+        assert!(matches!(
+            processor
+                .upstream_media_id("other-unseen-id", &context.server)
                 .await,
             Err(sqlx::Error::PoolClosed)
         ));

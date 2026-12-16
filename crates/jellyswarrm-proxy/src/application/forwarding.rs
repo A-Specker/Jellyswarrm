@@ -1,24 +1,13 @@
-//! Forward a client request that has no dedicated workflow to one backend.
-//!
-//! This is the proxy's default path. [`prepare`] decides *where* the request
-//! goes; [`forward`] sends it and translates the answer:
-//!
-//! 1. select the backend: a playback report goes to the owner of its item,
-//!    everything else through `request::routing`;
-//! 2. authorize the target: playlist/collection IDs must live on it, and the
-//!    proxy credentials are swapped for the backend session's;
-//! 3. build the upstream request: backend URL, credentials, IDs in path, query
-//!    and JSON body;
-//! 4. send it and translate a JSON response back to virtual IDs;
-//! 5. after success, update proxy state (catalog caches, client sessions,
-//!    episode preference, playback bindings).
+//! Backend fallback for requests left after local catalog and session handling.
+//! Prepare the authorized target, translate once in each direction and commit
+//! playback bindings only after a successful, validated response.
 use hyper::{
     body::Bytes,
     header::{self, HeaderMap, HeaderValue},
     Method, Response, StatusCode,
 };
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn, Level};
 
 use crate::{
     application::{
@@ -34,7 +23,6 @@ use crate::{
     },
     protocol::routes::PlaybackSessionAction,
     protocol::url::{decoded_path_segments, replace_path_id},
-    servers::compare_routes,
     translation::{
         request_processor::RequestProcessingContext, response_processor::ResponseProcessingProfile,
     },
@@ -42,19 +30,17 @@ use crate::{
 };
 
 /// A request with its backend chosen and authorized, not yet sent.
-pub(crate) struct PreparedForward {
+struct PreparedForward {
     input: OperationRequest,
     /// Request path without the proxy URL prefix.
     path: String,
-    /// The client request, still addressed to the proxy with virtual IDs. Only a
-    /// playback report's `ItemId` differs from `input.original_request`.
-    normalized_request: reqwest::Request,
     target: AuthorizedTarget,
     report: Option<PlaybackReport>,
 }
 
 /// `POST /Sessions/Playing[/Progress|/Stopped]`: parsed once in `prepare`.
 struct PlaybackReport {
+    member: crate::domain::ids::VirtualItemId,
     action: PlaybackSessionAction,
     /// The body as the client sent it.
     body: Value,
@@ -62,30 +48,43 @@ struct PlaybackReport {
     pending_update: Option<PendingPlaybackSessionUpdate>,
 }
 
+impl PlaybackReport {
+    fn field(&self, name: &str) -> Option<&Value> {
+        self.body
+            .as_object()?
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }
+
+    fn resume_ticks(&self) -> Option<i64> {
+        if self.field("Failed").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let ticks = self.field("PositionTicks")?.as_i64()?;
+        (ticks > 0 || self.action == PlaybackSessionAction::Remove).then_some(ticks)
+    }
+}
+
 /// Choose and authorize the backend. Sends nothing and changes no state.
-pub(crate) async fn prepare(
+async fn prepare(
     state: &MediaServices,
-    input: OperationRequest,
+    mut input: OperationRequest,
     action: Option<PlaybackSessionAction>,
 ) -> Result<PreparedForward, ApplicationError> {
     let path = state
         .remove_prefix(input.original_request.url().path())
         .to_owned();
-    let mut normalized_request = input.original_request.try_clone().ok_or_else(|| {
-        ApplicationError::Internal(anyhow::anyhow!("client request body is not buffered"))
-    })?;
     let (target, report) = match action {
         None => (input.resolve_target(state).await?.target, None),
         Some(action) => {
-            let (target, report) =
-                prepare_report(state, &input, action, &mut normalized_request).await?;
+            let (target, report) = prepare_report(state, &mut input, action).await?;
             (target, Some(report))
         }
     };
     Ok(PreparedForward {
         input,
         path,
-        normalized_request,
         target,
         report,
     })
@@ -95,9 +94,8 @@ pub(crate) async fn prepare(
 /// would update another copy's playback state.
 async fn prepare_report(
     state: &MediaServices,
-    input: &OperationRequest,
+    input: &mut OperationRequest,
     action: PlaybackSessionAction,
-    request: &mut reqwest::Request,
 ) -> Result<(AuthorizedTarget, PlaybackReport), ApplicationError> {
     let invalid = |reason: &str| ApplicationError::InvalidRouting(anyhow::anyhow!("{reason}"));
     let analysis = input
@@ -117,6 +115,7 @@ async fn prepare_report(
 
     // Point the report at the owner's member item. Body translation then maps
     // that member ID to the backend's own item ID.
+    let request = &mut input.original_request;
     let body: Value = request
         .body()
         .and_then(|body| body.as_bytes())
@@ -149,6 +148,7 @@ async fn prepare_report(
     Ok((
         target,
         PlaybackReport {
+            member: member.virtual_media_id,
             action,
             body,
             pending_update,
@@ -156,12 +156,20 @@ async fn prepare_report(
     ))
 }
 
-/// Send the prepared request and return the translated backend response.
-/// Bodies are buffered; streamed media delivery uses `upstream::delivery`.
 pub(crate) async fn forward(
     state: &MediaServices,
+    input: OperationRequest,
+    action: Option<PlaybackSessionAction>,
+    profile: ResponseProcessingProfile,
+) -> Result<Response<Bytes>, ApplicationError> {
+    let prepared = prepare(state, input, action).await?;
+    send(state, prepared, profile).await
+}
+
+async fn send(
+    state: &MediaServices,
     prepared: PreparedForward,
-    response_profile: ResponseProcessingProfile,
+    profile: ResponseProcessingProfile,
 ) -> Result<Response<Bytes>, ApplicationError> {
     if let Some(response) = update_aggregate(state, &prepared).await? {
         let bytes = serde_json::to_vec(&response).map_err(ApplicationError::Serialization)?;
@@ -172,41 +180,87 @@ pub(crate) async fn forward(
     }
 
     let upstream = build_upstream_request(state, &prepared).await?;
-    let is_mutation = !matches!(*upstream.method(), Method::GET | Method::HEAD);
-    let response = state
-        .reqwest_client
-        .execute(upstream)
-        .await
-        .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
-    let status = response.status();
-    if status.is_success() {
-        observe_success(state, &prepared, is_mutation).await;
+    let page = if prepared.input.can_reuse_read() && cacheable_page(&prepared.path) {
+        state
+            .catalog_snapshots
+            .document_identity(&upstream, &prepared.target)
     } else {
-        warn!("Upstream server returned error status: {}", status);
-    }
-
-    let mut headers = response.headers().clone();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
-    let body = translate_response(
-        state,
-        &prepared,
-        status,
-        &mut headers,
-        body,
-        response_profile,
-    )
-    .await?;
-    let response = client_response(status, &headers, body)?;
+        None
+    };
+    let (status, mut headers, body, save) =
+        match page.and_then(|key| state.catalog_snapshots.source_page(key)) {
+            Some(body) => {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                (StatusCode::OK, headers, body, None)
+            }
+            None => {
+                let response = state
+                    .reqwest_client
+                    .execute(upstream)
+                    .await
+                    .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
+                let status = response.status();
+                if status.is_success() {
+                    observe_success(state, &prepared).await;
+                } else {
+                    match upstream_status_level(status) {
+                        Level::DEBUG => debug!("Upstream server returned {}", status),
+                        Level::INFO => info!("Upstream server returned {}", status),
+                        _ => warn!("Upstream server returned error status: {}", status),
+                    }
+                }
+                let headers = response.headers().clone();
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
+                (status, headers, body, page)
+            }
+        };
+    let body =
+        translate_response(state, &prepared, status, &mut headers, body, profile, save).await?;
+    remove_hop_by_hop_headers(&mut headers);
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
 
     if status.is_success() {
-        if let Some(update) = prepared.report.and_then(|report| report.pending_update) {
-            update.commit(&state.playback_registry).await;
+        if let Some(report) = prepared.report {
+            if let (Some(session), Some(ticks)) = (prepared.target.session(), report.resume_ticks())
+            {
+                let source = prepared
+                    .input
+                    .body_analysis
+                    .and_then(|a| a.requested_play_source_id);
+                state
+                    .playback_registry
+                    .remember_resume(session, &report.member, ticks, source)
+                    .await;
+            }
+            if let Some(update) = report.pending_update {
+                update.commit(&state.playback_registry).await;
+            }
         }
     }
     Ok(response)
+}
+
+fn cacheable_page(path: &str) -> bool {
+    let path = path.trim_end_matches('/').to_ascii_lowercase();
+    matches!(
+        path.as_str(),
+        "/movies/recommendations"
+            | "/shows/upcoming"
+            | "/search/hints"
+            | "/userviews/groupingoptions"
+    ) || matches!(
+        path.split('/').collect::<Vec<_>>().as_slice(),
+        ["", "playlists", _, "items"] | ["", "items", _, "collections" | "ancestors"]
+    )
 }
 
 /// Backend URL and credentials, plus virtual→backend IDs in the JSON body.
@@ -215,10 +269,13 @@ async fn build_upstream_request(
     prepared: &PreparedForward,
 ) -> Result<reqwest::Request, ApplicationError> {
     let target = &prepared.target;
-    let mut request = state
-        .request_builder()
-        .build(target, &prepared.normalized_request)
-        .await?;
+    let mut request = prepared.input.build_for(state, target).await?;
+    if request
+        .body()
+        .is_none_or(|body| body.as_bytes() == Some(&[]))
+    {
+        return Ok(request);
+    }
     let processing = RequestProcessingContext {
         server: target.server().clone(),
         session: target.session().cloned(),
@@ -239,6 +296,7 @@ async fn translate_response(
     headers: &mut HeaderMap,
     body: Bytes,
     profile: ResponseProcessingProfile,
+    save: Option<crate::application::catalog::snapshots::DocumentIdentity>,
 ) -> Result<Bytes, ApplicationError> {
     let is_json = headers
         .get(header::CONTENT_TYPE)
@@ -262,6 +320,19 @@ async fn translate_response(
             return Ok(body);
         }
     };
+    // Retain only the untranslated source bytes. Cached and live pages
+    // share parsing, authorization-dependent translation and response framing.
+    if let Some(key) = save.filter(|_| {
+        status == StatusCode::OK
+            && !headers.contains_key(header::SET_COOKIE)
+            && !headers.contains_key(header::CACHE_CONTROL)
+            && headers
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|v| v.as_bytes().starts_with(b"application/json"))
+            && (value.is_array() || value["Items"].is_array() || value["SearchHints"].is_array())
+    }) {
+        state.catalog_snapshots.remember_source_page(key, &body);
+    }
     let token = prepared
         .input
         .context
@@ -300,29 +371,33 @@ async fn translate_response(
     Ok(processed.into())
 }
 
-fn client_response(
-    status: StatusCode,
-    headers: &HeaderMap,
-    body: Bytes,
-) -> Result<Response<Bytes>, ApplicationError> {
-    let mut builder = Response::builder().status(status);
-    let mut headers = headers.clone();
-    remove_hop_by_hop_headers(&mut headers);
-    for (name, value) in &headers {
-        builder = builder.header(name, value);
+/// Log level for a non-success upstream status. A 304 answers a conditional
+/// request from the client's cache and only matters when debugging. A 404 is
+/// usually routine (an item without that artwork, for example) but can also
+/// point to a real problem, so it stays visible at info. Everything else is a
+/// warning.
+fn upstream_status_level(status: StatusCode) -> Level {
+    match status {
+        StatusCode::NOT_MODIFIED => Level::DEBUG,
+        StatusCode::NOT_FOUND => Level::INFO,
+        _ => Level::WARN,
     }
-    builder
-        .body(body)
-        .map_err(|error| ApplicationError::Internal(error.into()))
 }
 
 /// Proxy-side effects of a request the backend accepted. Runs before the
 /// response body is read; playback-binding commits wait for response validation.
-async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_mutation: bool) {
+async fn observe_success(state: &MediaServices, prepared: &PreparedForward) {
     let context = &prepared.input.context;
-    if is_mutation {
+    if !matches!(
+        *prepared.input.original_request.method(),
+        Method::GET | Method::HEAD
+    ) {
         if let Some(user) = context.user() {
-            state.catalog_snapshots.invalidate_viewer(&user.id);
+            if is_user_data_write(&prepared.path) {
+                state.catalog_snapshots.user_data_changed(&user.id);
+            } else if !is_write_without_catalog_effect(&prepared.path) {
+                state.catalog_snapshots.invalidate_viewer(&user.id);
+            }
         }
     }
     let (Some(report), Some(user), Some(token)) = (
@@ -348,12 +423,7 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_m
     if stopped {
         return;
     }
-    let Some(item) = report.body.as_object().and_then(|object| {
-        object
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("ItemId"))
-            .and_then(|(_, value)| value.as_str())
-    }) else {
+    let Some(item) = report.field("ItemId").and_then(Value::as_str) else {
         return;
     };
     match EpisodeContinuity::prepare(
@@ -371,6 +441,66 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_m
         }
         Ok(None) => {}
         Err(_) => warn!("Could not retain episode server preference after playback report"),
+    }
+}
+
+/// Writes that cannot change any listing: client preferences, logs and
+/// playback negotiation. Clients send some of these on every start or view
+/// change, so treating them as inventory writes would discard every cached
+/// listing of the caller.
+fn is_write_without_catalog_effect(path: &str) -> bool {
+    let segments = decoded_path_segments(path);
+    let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
+    let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
+    match segments.as_slice() {
+        [first, ..]
+            if [
+                "DisplayPreferences",
+                "ClientLog",
+                "Sessions",
+                "SyncPlay",
+                "QuickConnect",
+            ]
+            .iter()
+            .any(|name| is(first, name)) =>
+        {
+            true
+        }
+        [items, _, tag] if is(items, "Items") => is(tag, "PlaybackInfo"),
+        [videos, tag, ..] if is(videos, "Videos") => is(tag, "ActiveEncodings"),
+        _ => false,
+    }
+}
+
+/// Writes that change only the caller's watched, favorite, rating or progress
+/// state. Cached listings keep their inventory and refresh this state per page.
+/// Every other write discards the caller's cached listings.
+fn is_user_data_write(path: &str) -> bool {
+    let segments = decoded_path_segments(path);
+    let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
+    let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
+    match segments.as_slice() {
+        [sessions, playing] | [sessions, playing, _]
+            if is(sessions, "Sessions") && is(playing, "Playing") =>
+        {
+            true
+        }
+        // Playback start, progress and stop reports by item.
+        [playing, _] | [playing, _, _] if is(playing, "PlayingItems") => true,
+        [users, _, playing, _] | [users, _, playing, _, _]
+            if is(users, "Users") && is(playing, "PlayingItems") =>
+        {
+            true
+        }
+        [tag, _] if is(tag, "UserPlayedItems") || is(tag, "UserFavoriteItems") => true,
+        [users, _, tag, _] if is(users, "Users") => {
+            is(tag, "PlayedItems") || is(tag, "FavoriteItems")
+        }
+        [users, _, items, _, tag] if is(users, "Users") && is(items, "Items") => {
+            is(tag, "Rating") || is(tag, "UserData")
+        }
+        [items, _, tag] if is(items, "UserItems") => is(tag, "Rating") || is(tag, "UserData"),
+        _ => false,
     }
 }
 
@@ -421,14 +551,7 @@ async fn update_aggregate(
                 .at(FailureStage::ResourceLookup),
         );
     }
-    members.sort_by(|left, right| {
-        compare_routes(
-            &right.server,
-            right.mapping.original_media_id.as_str(),
-            &left.server,
-            left.mapping.original_media_id.as_str(),
-        )
-    });
+    members.sort_by(|left, right| right.compare_route(left));
     let mut targets = Vec::new();
     for member in members {
         let target = request
@@ -459,7 +582,7 @@ async fn update_aggregate(
         )
         .await?;
         // Also invalidate after a partial write if a later member rejects it.
-        state.catalog_snapshots.invalidate_viewer(scope.user_id());
+        state.catalog_snapshots.user_data_changed(scope.user_id());
         if result.is_none() {
             state
                 .process_response_json(
@@ -488,6 +611,60 @@ async fn update_aggregate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_personal_state_writes_keep_cached_inventories() {
+        for path in [
+            "/Sessions/Playing",
+            "/Sessions/Playing/Progress",
+            "/sessions/playing/stopped",
+            "/Users/u/PlayedItems/item",
+            "/Users/u/FavoriteItems/item",
+            "/UserPlayedItems/item",
+            "/UserFavoriteItems/item",
+            "/Users/u/Items/item/Rating",
+            "/UserItems/item/Rating",
+            "/UserItems/item/UserData",
+            "/PlayingItems/item",
+            "/PlayingItems/item/Progress",
+            "/Users/u/PlayingItems/item",
+            "/Users/u/PlayingItems/item/Progress",
+        ] {
+            assert!(super::is_user_data_write(path), "{path}");
+        }
+        for path in [
+            "/Items/item",
+            "/Items/item/Refresh",
+            "/Collections",
+            "/Playlists/list/Items",
+            "/Library/Refresh",
+            "/Users/u/Policy",
+        ] {
+            assert!(!super::is_user_data_write(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn client_housekeeping_writes_keep_cached_listings() {
+        for path in [
+            "/DisplayPreferences/usersettings",
+            "/ClientLog/Document",
+            "/Sessions/Capabilities/Full",
+            "/Items/item/PlaybackInfo",
+            "/Videos/ActiveEncodings",
+            "/SyncPlay/Join",
+        ] {
+            assert!(super::is_write_without_catalog_effect(path), "{path}");
+        }
+        for path in [
+            "/Items/item",
+            "/Items/item/Refresh",
+            "/Users/u/Configuration",
+            "/Playlists/list/Items",
+            "/Collections",
+        ] {
+            assert!(!super::is_write_without_catalog_effect(path), "{path}");
+        }
+    }
 
     use super::*;
     use crate::{
@@ -503,6 +680,24 @@ mod tests {
         translation::request_analyzer::RequestBodyAnalysisResult,
     };
     use hyper::StatusCode;
+
+    #[test]
+    fn upstream_status_log_levels() {
+        assert_eq!(
+            upstream_status_level(StatusCode::NOT_MODIFIED),
+            Level::DEBUG
+        );
+        assert_eq!(upstream_status_level(StatusCode::NOT_FOUND), Level::INFO);
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert_eq!(upstream_status_level(status), Level::WARN, "{status}");
+        }
+    }
 
     async fn report_fixture() -> (MediaFixture, OperationRequest, wiremock::MockServer) {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -543,28 +738,24 @@ mod tests {
         );
         let user = LocalUser {
             id: "viewer".into(),
-            virtual_key: "proxy-token".into(),
+            login_id: None,
+            fixture_token: "proxy-token".into(),
             original_username: "Viewer".into(),
             local_credential: LocalCredential::Passwordless,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
         let session = AuthorizationSession {
-            id: 1,
             user_id: user.id.clone(),
-            mapping_id: 1,
-            server_url: server.url.to_string(),
             device: Device {
                 client: "Test".into(),
                 device: "Player".into(),
                 device_id: "player".into(),
                 version: "1".into(),
             },
+            upstream_device_id: None,
             jellyfin_token: "backend-token".into(),
             original_user_id: "backend-viewer".into(),
-            expires_at: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
         };
         let context = RequestContext::new(
             &original,
@@ -593,7 +784,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            prepared.normalized_request.url().host_str(),
+            prepared.input.original_request.url().host_str(),
             Some("proxy.example")
         );
         assert!(upstream.received_requests().await.unwrap().is_empty());
@@ -607,7 +798,7 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(503))
             .mount(&upstream)
             .await;
-        let response = forward(&state, prepared, ResponseProcessingProfile::Disabled)
+        let response = send(&state, prepared, ResponseProcessingProfile::Disabled)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -632,7 +823,7 @@ mod tests {
         let prepared = prepare(&state, input, Some(PlaybackSessionAction::Start))
             .await
             .unwrap();
-        let error = forward(
+        let error = send(
             &state,
             prepared,
             ResponseProcessingProfile::PlaylistPermissions,
@@ -668,7 +859,7 @@ mod tests {
         let prepared = prepare(&state, input, Some(PlaybackSessionAction::Start))
             .await
             .unwrap();
-        let response = forward(&state, prepared, ResponseProcessingProfile::Disabled)
+        let response = send(&state, prepared, ResponseProcessingProfile::Disabled)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);

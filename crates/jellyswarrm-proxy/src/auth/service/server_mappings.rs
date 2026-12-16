@@ -12,6 +12,21 @@ pub(crate) enum MappingCredentialError {
 }
 
 impl UserAuthorizationService {
+    /// Directory lookups only need names, never mapping credentials.
+    pub(crate) async fn mapped_usernames(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT m.mapped_username, u.original_username FROM server_mappings m
+             JOIN users u ON u.id = m.user_id WHERE m.server_id = ?
+             ORDER BY u.original_username COLLATE NOCASE",
+        )
+        .bind(server_id.as_i64())
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub(super) fn mapping_credentials_changed(
         &self,
         existing_mapping: &ServerMapping,
@@ -123,6 +138,7 @@ impl UserAuthorizationService {
         mapped_password: &Password,
         master_password: Option<&HashedPassword>,
     ) -> Result<i64, sqlx::Error> {
+        let _changed = super::AuthChange;
         let now = chrono::Utc::now();
 
         let existing_mapping = self
@@ -193,7 +209,7 @@ impl UserAuthorizationService {
         .await?;
 
         if credentials_changed {
-            let deleted = sqlx::query("DELETE FROM authorization_sessions WHERE mapping_id = ?")
+            let deleted = sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
                 .bind(mapping_id)
                 .execute(&mut *tx)
                 .await?
@@ -206,6 +222,11 @@ impl UserAuthorizationService {
         }
 
         tx.commit().await?;
+        drop(_changed);
+        self.session_changes.send_replace(());
+        if existing_mapping.is_none() || credentials_changed {
+            let _ = self.library_changes.send((user_id.to_owned(), None));
+        }
 
         info!(
             "Added or updated server mapping for user {} to server {}",
@@ -225,6 +246,7 @@ impl UserAuthorizationService {
         token: &str,
         encryption_key: &HashedPassword,
     ) -> Result<i64, sqlx::Error> {
+        let _changed = super::AuthChange;
         let (encrypted, credential_format) = if let Some(key) = &self.mapping_key {
             (
                 key.encrypt(&Password::from(token)),
@@ -250,7 +272,7 @@ impl UserAuthorizationService {
                 backend_user_id = excluded.backend_user_id,
                 encrypted_token = excluded.encrypted_token,
                 credential_format = excluded.credential_format,
-                updated_at = CURRENT_TIMESTAMP
+                updated_at = ?
             RETURNING id"#,
         )
         .bind(user_id)
@@ -260,13 +282,17 @@ impl UserAuthorizationService {
         .bind(backend_user_id)
         .bind(encrypted.as_str())
         .bind(credential_format.as_str())
+        .bind(chrono::Utc::now())
         .fetch_one(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM authorization_sessions WHERE mapping_id = ?")
+        sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        drop(_changed);
+        self.session_changes.send_replace(());
+        let _ = self.library_changes.send((user_id.to_owned(), None));
         Ok(id)
     }
 
@@ -362,6 +388,7 @@ impl UserAuthorizationService {
         if mapping.credential_format != CredentialFormat::Legacy {
             return Ok(mapping);
         }
+        let _changed = super::AuthChange;
         let user = self
             .get_user_by_id(&mapping.user_id)
             .await?
@@ -518,6 +545,7 @@ impl UserAuthorizationService {
         mapping: &ServerMapping,
         plaintext: &Password,
     ) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
         let MappingAuth::Password { username, password } = &mapping.auth else {
             return Err(sqlx::Error::Protocol("not a password mapping".into()));
         };
@@ -547,7 +575,7 @@ impl UserAuthorizationService {
         original_user_id: &str,
     ) -> Result<Option<String>, sqlx::Error> {
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT auth.user_id FROM authorization_sessions auth \
+            "SELECT DISTINCT auth.user_id FROM login_sessions auth \
              JOIN server_mappings sm ON auth.mapping_id = sm.id \
              JOIN users u ON auth.user_id = u.id \
              WHERE sm.server_id = ? AND auth.original_user_id = ? \
@@ -563,21 +591,28 @@ impl UserAuthorizationService {
 
     /// Delete a server mapping
     pub(crate) async fn delete_server_mapping(&self, mapping_id: i64) -> Result<bool, sqlx::Error> {
+        let _changed = super::AuthChange;
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query("DELETE FROM authorization_sessions WHERE mapping_id = ?")
+        sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
             .bind(mapping_id)
             .execute(&mut *tx)
             .await?;
 
-        let res = sqlx::query("DELETE FROM server_mappings WHERE id = ?")
-            .bind(mapping_id)
-            .execute(&mut *tx)
-            .await?;
+        let owner: Option<String> =
+            sqlx::query_scalar("DELETE FROM server_mappings WHERE id = ? RETURNING user_id")
+                .bind(mapping_id)
+                .fetch_optional(&mut *tx)
+                .await?;
 
         tx.commit().await?;
-
-        Ok(res.rows_affected() > 0)
+        drop(_changed);
+        self.session_changes.send_replace(());
+        if let Some(user_id) = owner {
+            let _ = self.library_changes.send((user_id, None));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Get all servers mapped to a user, sorted by priority
@@ -585,6 +620,18 @@ impl UserAuthorizationService {
         &self,
         user_id: &str,
     ) -> Result<Vec<Server>, sqlx::Error> {
+        Ok(self
+            .caches
+            .mapped_servers
+            .get_or_load(user_id.to_owned(), self.load_mapped_servers(user_id))
+            .await?
+            .to_vec())
+    }
+
+    async fn load_mapped_servers(
+        &self,
+        user_id: &str,
+    ) -> Result<std::sync::Arc<[Server]>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
             SELECT s.id, s.name, s.url, s.priority, s.media_streaming_mode, s.created_at, s.updated_at
@@ -598,11 +645,6 @@ impl UserAuthorizationService {
         .fetch_all(&self.pool)
         .await?;
 
-        let servers = rows
-            .into_iter()
-            .map(Server::from_row)
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-
-        Ok(servers)
+        rows.into_iter().map(Server::from_row).collect()
     }
 }

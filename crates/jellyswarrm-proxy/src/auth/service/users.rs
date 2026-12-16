@@ -2,6 +2,14 @@
 use super::*;
 use crate::domain::user_id::UserId;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LoginScreenError {
+    #[error("This username cannot be displayed safely on client login screens")]
+    UnsafeName,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
 impl UserAuthorizationService {
     pub(super) fn normalized_username_key(username: &str) -> String {
         username.trim().to_string()
@@ -13,45 +21,13 @@ impl UserAuthorizationService {
         username: &str,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
-        let username_key = Self::normalized_username_key(username);
-
+        let _changed = super::AuthChange;
         if let Some(user) = self.get_user_by_username(username).await? {
             return Ok(user);
         }
-
-        // Create new user
-        let local_credential = LocalCredential::from_password(password).await?;
-        let virtual_key = generate_token();
-        let user_id = UserId::from(generate_token());
-        let now = chrono::Utc::now();
-
-        sqlx::query(
-            r#"
-            INSERT INTO users
-                (id, virtual_key, original_username, original_password_hash, local_credential_kind, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&user_id)
-        .bind(&virtual_key)
-        .bind(&username_key)
-        .bind(local_credential.stored_hash())
-        .bind(local_credential.kind())
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
+        let user = self.insert_user(username, password).await?;
         info!("Created new user for: {}", username);
-
-        Ok(LocalUser {
-            id: user_id,
-            virtual_key,
-            original_username: username_key,
-            local_credential,
-            created_at: now,
-            updated_at: now,
-        })
+        Ok(user)
     }
 
     /// Resolve an existing login identity or create it after upstream authentication.
@@ -86,6 +62,15 @@ impl UserAuthorizationService {
         username: &str,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
+        let _changed = super::AuthChange;
+        self.insert_user(username, password).await
+    }
+
+    async fn insert_user(
+        &self,
+        username: &str,
+        password: &Password,
+    ) -> Result<LocalUser, sqlx::Error> {
         let local_credential = LocalCredential::from_password(password).await?;
         let username_key = Self::normalized_username_key(username);
         let virtual_key = generate_token();
@@ -110,8 +95,10 @@ impl UserAuthorizationService {
         .await?;
 
         Ok(LocalUser {
-            id: user_id,
-            virtual_key,
+            id: user_id.clone(),
+            login_id: None,
+            #[cfg(test)]
+            fixture_token: format!("fixture-login-{user_id}"),
             original_username: username_key,
             local_credential,
             created_at: now,
@@ -126,7 +113,7 @@ impl UserAuthorizationService {
     ) -> Result<Option<LocalUser>, sqlx::Error> {
         let user = sqlx::query_as::<_, LocalUser>(
             r#"
-            SELECT id, virtual_key, original_username, original_password_hash,
+            SELECT id, original_username, original_password_hash,
                    local_credential_kind, created_at, updated_at
             FROM users
             WHERE lower(trim(original_username)) = lower(trim(?))
@@ -139,54 +126,89 @@ impl UserAuthorizationService {
         Ok(user)
     }
 
-    /// Get user by virtual key
-    pub(crate) async fn get_user_by_virtual_key(
+    pub(crate) async fn resolve_credential(
         &self,
-        virtual_key: &str,
-    ) -> Result<Option<LocalUser>, sqlx::Error> {
-        let user = sqlx::query_as::<_, LocalUser>(
-            r#"
-            SELECT id, virtual_key, original_username, original_password_hash,
-                   local_credential_kind, created_at, updated_at
-            FROM users
-            WHERE virtual_key = ?
-            "#,
-        )
-        .bind(virtual_key)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(user)
+        token: &str,
+    ) -> Result<Option<(LocalUser, CallerCredential)>, sqlx::Error> {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::Ordering;
+        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let cached = self
+            .caches
+            .credentials
+            .get_or_load(hash, self.load_credential(token, &hash))
+            .await?;
+        let Some(cached) = cached else {
+            return Ok(None);
+        };
+        if !cached.api_key {
+            let now = chrono::Utc::now().timestamp();
+            let last_used_at = cached.last_used_at.load(Ordering::Acquire);
+            if last_used_at <= now - 600
+                && cached
+                    .last_used_at
+                    .compare_exchange(last_used_at, now, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                sqlx::query("UPDATE client_logins SET last_used_at=unixepoch() WHERE id=? AND last_used_at<=unixepoch()-600").bind(cached.login_id).execute(&self.pool).await?;
+            }
+        }
+        Ok(Some((cached.user, cached.credential)))
     }
 
-    /// Resolve either a login token or an application API key to its virtual user.
+    async fn load_credential(
+        &self,
+        token: &str,
+        hash: &[u8; 32],
+    ) -> Result<Option<super::CachedCredential>, sqlx::Error> {
+        use sqlx::FromRow;
+        let row = sqlx::query(
+            "SELECT u.*, c.login_id, c.api_key,c.last_used_at FROM users u JOIN (
+                SELECT user_id, id AS login_id, 0 AS api_key,last_used_at FROM client_logins WHERE token_hash = ?
+                UNION ALL SELECT k.user_id, l.id, 1,l.last_used_at FROM virtual_user_api_keys k
+                JOIN client_logins l ON l.api_key_id = k.id WHERE k.access_token = ?
+            ) c ON c.user_id = u.id",
+        )
+        .bind(hash.to_vec())
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            let api_key = row.try_get::<bool, _>("api_key")?;
+            let login_id: i64 = row.try_get("login_id")?;
+            let credential = if api_key {
+                CallerCredential::ApplicationKey(login_id)
+            } else {
+                CallerCredential::Login(login_id)
+            };
+            let mut user = LocalUser::from_row(&row)?;
+            user.login_id = Some(login_id);
+            Ok(super::CachedCredential {
+                user,
+                credential,
+                login_id,
+                api_key,
+                last_used_at: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+                    row.try_get("last_used_at")?,
+                )),
+            })
+        })
+        .transpose()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn get_user_by_token(
         &self,
         token: &str,
     ) -> Result<Option<LocalUser>, sqlx::Error> {
-        if let Some(user) = self.get_user_by_virtual_key(token).await? {
-            return Ok(Some(user));
-        }
-
-        sqlx::query_as::<_, LocalUser>(
-            r#"
-            SELECT u.id, u.virtual_key, u.original_username, u.original_password_hash,
-                   u.local_credential_kind, u.created_at, u.updated_at
-            FROM users u
-            JOIN virtual_user_api_keys key ON key.user_id = u.id
-            WHERE key.access_token = ?
-            "#,
-        )
-        .bind(token)
-        .fetch_optional(&self.pool)
-        .await
+        Ok(self.resolve_credential(token).await?.map(|(user, _)| user))
     }
 
     /// Get user by virtual ID, accepting equivalent UUID formats.
     pub(crate) async fn get_user_by_id(&self, id: &str) -> Result<Option<LocalUser>, sqlx::Error> {
         let user = sqlx::query_as::<_, LocalUser>(
             r#"
-            SELECT id, virtual_key, original_username, original_password_hash,
+            SELECT id, original_username, original_password_hash,
                    local_credential_kind, created_at, updated_at
             FROM users
             WHERE id = ?
@@ -222,6 +244,7 @@ impl UserAuthorizationService {
         mut user: LocalUser,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
+        let _changed = super::AuthChange;
         let LocalCredential::Password(old_hash) = &user.local_credential else {
             return Ok(user);
         };
@@ -262,7 +285,7 @@ impl UserAuthorizationService {
     pub(crate) async fn list_users(&self) -> Result<Vec<LocalUser>, sqlx::Error> {
         let users = sqlx::query_as::<_, LocalUser>(
             r#"
-            SELECT id, virtual_key, original_username, original_password_hash,
+            SELECT id, original_username, original_password_hash,
                    local_credential_kind, created_at, updated_at
             FROM users
             ORDER BY original_username COLLATE NOCASE
@@ -273,12 +296,77 @@ impl UserAuthorizationService {
         Ok(users)
     }
 
+    /// Only accounts with a mapping to this server can contribute sightings.
+    pub(crate) async fn mapped_users(
+        &self,
+        server: crate::domain::ids::ServerId,
+    ) -> Result<Vec<LocalUser>, sqlx::Error> {
+        sqlx::query_as("SELECT u.id, u.original_username, u.original_password_hash, u.local_credential_kind, u.created_at, u.updated_at
+            FROM users u JOIN server_mappings m ON m.user_id = u.id
+            WHERE m.server_id = ? ORDER BY u.original_username COLLATE NOCASE")
+            .bind(server.as_i64()).fetch_all(&self.pool).await
+    }
+
+    /// Users an administrator chose to show as profile tiles on client login screens.
+    pub(crate) async fn list_login_screen_users(&self) -> Result<Vec<LocalUser>, sqlx::Error> {
+        let mut users = sqlx::query_as::<_, LocalUser>(
+            r#"
+            SELECT id, original_username, original_password_hash,
+                   local_credential_kind, created_at, updated_at
+            FROM users
+            WHERE show_on_login_screen
+            ORDER BY original_username COLLATE NOCASE
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        users.retain(LocalUser::supports_login_tile);
+        Ok(users)
+    }
+
+    pub(crate) async fn is_shown_on_login_screen(
+        &self,
+        user_id: &UserId,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT show_on_login_screen FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    /// Returns false when the user does not exist.
+    pub(crate) async fn set_shown_on_login_screen(
+        &self,
+        user_id: &str,
+        shown: bool,
+    ) -> Result<bool, LoginScreenError> {
+        let _changed = super::AuthChange;
+        if shown {
+            let Some(user) = self.get_user_by_id(user_id).await? else {
+                return Ok(false);
+            };
+            if !user.supports_login_tile() {
+                return Err(LoginScreenError::UnsafeName);
+            }
+        }
+        let res = sqlx::query(
+            "UPDATE users SET show_on_login_screen = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(shown)
+        .bind(UserId::new(user_id))
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Delete a user
     pub(crate) async fn delete_user(&self, user_id: &str) -> Result<bool, sqlx::Error> {
+        let _changed = super::AuthChange;
         let res = sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(user_id)
             .execute(&self.pool)
             .await?;
+        self.session_changes.send_replace(());
         Ok(res.rows_affected() > 0)
     }
 
@@ -311,6 +399,7 @@ impl UserAuthorizationService {
         local_credential: &LocalCredential,
         admin_password: &Password,
     ) -> Result<bool, sqlx::Error> {
+        let _changed = super::AuthChange;
         let user_id = &expected_user.id;
         let prior_key = expected_user.local_credential.mapping_key();
         let mut transaction = self.pool.begin().await?;

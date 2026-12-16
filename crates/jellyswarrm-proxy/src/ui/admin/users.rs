@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use tracing::{error, info};
 
 use crate::{
+    application::admin::users::DiscoveredBackendUser,
     auth::federation::ServerSyncResult,
-    auth::service::{LocalUser, ServerMapping},
+    auth::service::{LocalUser, LoginScreenError, ServerMapping},
     domain::ids::ServerId,
     domain::security::Password,
     http::state::ManagementState,
@@ -23,6 +24,8 @@ use crate::{
 #[derive(Template)]
 #[template(path = "admin/users.html")]
 pub(crate) struct UsersPageTemplate {
+    servers: Vec<Server>,
+    can_browse_accounts: bool,
     pub(crate) ui_route: String,
 }
 
@@ -30,7 +33,9 @@ pub(crate) struct UserWithMappings {
     pub(crate) user: LocalUser,
     pub(crate) mappings: Vec<(ServerMapping, Server, i64)>, // per mapping session count
     pub(crate) available_servers: Vec<Server>,              // servers not yet mapped
+    can_choose_account: bool,
     pub(crate) total_sessions: i64,
+    pub(crate) show_on_login_screen: Option<bool>,
 }
 
 #[derive(Template)]
@@ -46,6 +51,12 @@ pub(crate) struct UserListTemplate {
 pub(crate) struct UserItemTemplate {
     pub(crate) uwm: UserWithMappings,
     pub(crate) ui_route: String,
+}
+
+#[derive(Template)]
+#[template(path = "admin/discovered_users.html")]
+pub(crate) struct DiscoveredUsersTemplate {
+    result: Result<Vec<DiscoveredBackendUser>, &'static str>,
 }
 
 #[derive(Deserialize)]
@@ -64,10 +75,22 @@ pub(crate) struct AddMappingForm {
     pub(crate) mapped_password: Password,
 }
 
+async fn discovery_servers(state: &ManagementState) -> Vec<ServerId> {
+    state
+        .server_storage
+        .server_ids_with_admin()
+        .await
+        .unwrap_or_else(|e| {
+            error!(%e, "Failed to check server admin configuration");
+            Vec::new()
+        })
+}
+
 pub(crate) async fn create_user_with_mappings(
     state: &ManagementState,
     user: LocalUser,
     servers: &[Server],
+    discovery_servers: &[ServerId],
 ) -> UserWithMappings {
     // Session counts keyed by canonical server URL for template display.
     let mut session_counts: HashMap<String, i64> = HashMap::new();
@@ -110,26 +133,40 @@ pub(crate) async fn create_user_with_mappings(
         .cloned()
         .collect();
     let user_total_sessions: i64 = mappings_vec.iter().map(|(_, _, c)| *c).sum();
+    let show_on_login_screen = state
+        .user_authorization
+        .is_shown_on_login_screen(&user.id)
+        .await
+        .inspect_err(|e| error!("Failed to read login screen visibility: {}", e))
+        .ok();
     UserWithMappings {
         user,
         mappings: mappings_vec,
+        can_choose_account: available_servers
+            .iter()
+            .any(|server| discovery_servers.contains(&server.id)),
         available_servers,
         total_sessions: user_total_sessions,
+        show_on_login_screen,
     }
 }
 
 /// Main users page
 pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl IntoResponse {
+    let servers = match state.server_storage.list_servers().await {
+        Ok(servers) => servers,
+        Err(e) => {
+            error!(%e, "Failed to list servers for account discovery");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
+        }
+    };
+    let configured = discovery_servers(&state).await;
     let template = UsersPageTemplate {
+        can_browse_accounts: servers.iter().any(|server| configured.contains(&server.id)),
+        servers,
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render users template: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> impl IntoResponse {
@@ -157,18 +194,13 @@ pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> imp
     };
 
     // Build UserWithMappings and render single item template
-    let uwm = create_user_with_mappings(state, user, &servers).await;
+    let configured = discovery_servers(state).await;
+    let uwm = create_user_with_mappings(state, user, &servers, &configured).await;
     let template = UserItemTemplate {
         uwm,
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Render error: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 fn with_popup(mut response: Response, message: String) -> Response {
@@ -211,9 +243,10 @@ async fn get_user_list_impl(
 
     match state.user_authorization.list_users().await {
         Ok(users) => {
+            let configured = discovery_servers(state).await;
             let mut result = Vec::new();
             for user in users {
-                result.push(create_user_with_mappings(state, user, &servers).await);
+                result.push(create_user_with_mappings(state, user, &servers, &configured).await);
             }
 
             let template = UserListTemplate {
@@ -221,13 +254,7 @@ async fn get_user_list_impl(
                 ui_route: state.paths.ui_route(),
                 sync_report: report,
             };
-            match template.render() {
-                Ok(html) => Html(html).into_response(),
-                Err(e) => {
-                    error!("Render error: {}", e);
-                    (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-                }
-            }
+            crate::ui::render(template)
         }
         Err(e) => {
             error!("Failed to list users: {}", e);
@@ -239,6 +266,17 @@ async fn get_user_list_impl(
 /// List users with mappings
 pub(crate) async fn get_user_list(State(state): State<ManagementState>) -> impl IntoResponse {
     get_user_list_impl(&state, None).await
+}
+
+pub(crate) async fn get_discovered_users(
+    State(state): State<ManagementState>,
+    Path(id): Path<ServerId>,
+) -> impl IntoResponse {
+    let result = state.user_administration.discover_backend_users(id).await;
+    (
+        [("Cache-Control", "no-store")],
+        crate::ui::render(DiscoveredUsersTemplate { result }),
+    )
 }
 
 /// Add user
@@ -521,6 +559,47 @@ pub(crate) async fn delete_mapping(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct LoginScreenForm {
+    /// Unchecked checkboxes are omitted from the form body, so absent means hidden.
+    #[serde(default)]
+    pub(crate) show_on_login_screen: bool,
+}
+
+/// Show or hide a user's profile tile on client login screens.
+pub(crate) async fn set_login_screen_visibility(
+    State(state): State<ManagementState>,
+    Path(user_id): Path<String>,
+    Form(form): Form<LoginScreenForm>,
+) -> Response {
+    match state
+        .user_authorization
+        .set_shown_on_login_screen(&user_id, form.show_on_login_screen)
+        .await
+    {
+        // The switch itself shows the new state, so no popup is needed.
+        Ok(true) => get_user_item(&state, &user_id).await.into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Html("<div class=\"alert alert-error\">User not found</div>"),
+        )
+            .into_response(),
+        Err(LoginScreenError::UnsafeName) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This username cannot be displayed safely on client login screens",
+        )
+            .into_response(),
+        Err(LoginScreenError::Database(e)) => {
+            error!("Failed to update login screen visibility: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("<div class=\"alert alert-error\">Failed to update login screen visibility</div>"),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Delete sessions
 pub(crate) async fn delete_sessions(
     State(state): State<ManagementState>,
@@ -543,5 +622,80 @@ pub(crate) async fn delete_sessions(
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{AppConfig, MediaStreamingMode},
+        domain::security::encrypt_password,
+        persistence::MIGRATOR,
+        test_support::adapters::AdapterFixture,
+    };
+
+    async fn html(response: impl IntoResponse) -> String {
+        let response = response.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_controls_require_an_eligible_server_and_preserve_manual_entry() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let config = AppConfig::default();
+        let password = encrypt_password(&"secret".into(), &(&config.password).into()).unwrap();
+        let state = AdapterFixture::new(pool, config).await.management;
+        let servers = &state.server_storage;
+        let id = servers
+            .add_server("Home", "http://home.test", 100, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        servers
+            .add_server(
+                "Archive",
+                "http://archive.test",
+                50,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let user = state
+            .user_authorization
+            .create_user("David", &"local".into())
+            .await
+            .unwrap();
+
+        let page = async || html(users_page(State(state.clone())).await).await;
+        let list = async || html(get_user_list(State(state.clone())).await).await;
+        assert!(!page().await.contains("Browse server accounts"));
+        let manual = list().await;
+        assert!(!manual.contains("Choose server account"));
+        assert!(manual.contains("name=\"mapped_username\""));
+
+        servers
+            .add_server_admin(id, "admin", &password)
+            .await
+            .unwrap();
+        assert!(page().await.contains("Browse server accounts"));
+        assert!(list().await.contains("Choose server account"));
+
+        let server = servers.get_server_by_id(id).await.unwrap().unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&user.id, &server, "Dave", &"remote".into(), None)
+            .await
+            .unwrap();
+        let item = html(get_user_item(&state, &user.id).await).await;
+        assert!(!item.contains("Choose server account"));
+        assert!(item.contains("Archive"));
+        assert!(page().await.contains("Browse server accounts"));
+        servers.delete_server_admin(id).await.unwrap();
+        assert!(!page().await.contains("Browse server accounts"));
     }
 }

@@ -21,7 +21,7 @@ pub(crate) enum StreamIndex {
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackRequest {
     pub(crate) always_burn_in_subtitle_when_transcoding: Option<bool>,
     pub(crate) audio_stream_index: Option<StreamIndex>,
@@ -43,7 +43,7 @@ pub(crate) struct PlaybackRequest {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackResponse {
     pub(crate) media_sources: Vec<MediaSource>,
-    pub(crate) play_session_id: String,
+    pub(crate) play_session_id: Option<String>,
 
     #[serde(flatten)]
     pub(crate) extra: std::collections::HashMap<String, serde_json::Value>,
@@ -76,6 +76,20 @@ pub(crate) struct PublicServerInfo {
     pub(crate) operating_system: String,
     pub(crate) id: String,
     pub(crate) startup_wizard_completed: bool,
+}
+
+/// The anonymous `/Users/Public` view of a user: enough for a login tile, without
+/// a policy (SDK clients treat a present policy's fields as required).
+#[multi_case_struct(pascal, camel)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub(crate) struct PublicUser {
+    pub(crate) name: String,
+    pub(crate) server_id: String,
+    pub(crate) id: String,
+    pub(crate) has_password: bool,
+    pub(crate) has_configured_password: bool,
+    pub(crate) has_configured_easy_password: bool,
+    pub(crate) enable_auto_login: bool,
 }
 
 #[multi_case_struct(pascal, camel)]
@@ -188,12 +202,38 @@ pub(crate) struct PlayState {
     pub(crate) playback_order: Option<String>,
 }
 
+/// Jellyfin accepts lists as a JSON array, a comma-separated string
+/// (jellyfin-kodi sends "Audio,Video") or null. Entries are trimmed and
+/// empty ones dropped, whichever form the list arrives in.
+fn list_or_comma_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<String>),
+        Text(String),
+    }
+    let entries = match Option::<ListOrString>::deserialize(d)? {
+        None => Vec::new(),
+        Some(ListOrString::List(list)) => list,
+        Some(ListOrString::Text(text)) => text.split(',').map(str::to_owned).collect(),
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|s| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        })
+        .collect())
+}
+
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub(crate) struct Capabilities {
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) playable_media_types: Vec<String>,
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) supported_commands: Vec<String>,
     pub(crate) supports_media_control: bool,
     pub(crate) supports_persistent_identifier: bool,
@@ -230,11 +270,43 @@ pub(crate) struct ItemsResponseWithCount {
 }
 
 /// Accept either the wrapped response with count or a bare array of `MediaItem`.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(untagged)]
 pub(crate) enum ItemsResponseVariants {
     WithCount(ItemsResponseWithCount),
     Bare(Vec<MediaItem>),
+}
+
+/// Chooses the variant from the document's shape. A derived untagged enum
+/// would first copy the whole page into an intermediate tree to try each
+/// variant in turn, which dominated decoding large listings.
+impl<'de> Deserialize<'de> for ItemsResponseVariants {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Variants;
+        impl<'de> serde::de::Visitor<'de> for Variants {
+            type Value = ItemsResponseVariants;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an items response or an array of items")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                ItemsResponseWithCount::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    map,
+                ))
+                .map(ItemsResponseVariants::WithCount)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Vec::<MediaItem>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(ItemsResponseVariants::Bare)
+            }
+        }
+        deserializer.deserialize_any(Variants)
+    }
 }
 
 impl ItemsResponseVariants {
@@ -303,8 +375,10 @@ pub(crate) struct MediaItem {
     pub(crate) display_preferences_id: Option<String>,
     pub(crate) tags: Option<Vec<String>>,
     pub(crate) series_primary_image_tag: Option<String>,
+    #[serde(default, deserialize_with = "image_tags")]
     pub(crate) image_tags: Option<ImageTags>,
     pub(crate) backdrop_image_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "image_blur_hashes")]
     pub(crate) image_blur_hashes: Option<ImageBlurHashes>,
     pub(crate) original_title: Option<String>,
     pub(crate) media_sources: Option<Vec<MediaSource>>,
@@ -362,108 +436,96 @@ impl MediaItem {
     }
 
     pub(crate) fn cmp_by(&self, other: &Self, sort_by: enums::ItemSortBy) -> std::cmp::Ordering {
-        use enums::ItemSortBy;
-        use std::cmp::Ordering;
+        self.sort_value(sort_by).compare(&other.sort_value(sort_by))
+    }
 
-        match sort_by {
-            ItemSortBy::ParentIndexNumber => self
-                .item_number("ParentIndexNumber")
-                .cmp(&other.item_number("ParentIndexNumber")),
-            ItemSortBy::IndexNumber => self
-                .item_number("IndexNumber")
-                .cmp(&other.item_number("IndexNumber")),
-            ItemSortBy::StartDate => compare_dates(
+    pub(crate) fn sort_value(&self, field: enums::ItemSortBy) -> MediaSortValue<'_> {
+        use enums::ItemSortBy::*;
+        use MediaSortValue::*;
+
+        let user_data = self.user_data.as_ref();
+        match field {
+            ParentIndexNumber => Integer(Some(self.item_number("ParentIndexNumber"))),
+            IndexNumber => Integer(Some(self.item_number("IndexNumber"))),
+            StartDate => Date(
                 self.extra_field("StartDate")
-                    .and_then(serde_json::Value::as_str),
-                other
-                    .extra_field("StartDate")
-                    .and_then(serde_json::Value::as_str),
+                    .and_then(serde_json::Value::as_str)
+                    .map(Into::into),
             ),
-            ItemSortBy::SortName => {
-                let left = self
-                    .sort_name
+            SortName => Text(
+                self.sort_name
                     .as_deref()
                     .or(self.name.as_deref())
-                    .unwrap_or("");
-                let right = other
-                    .sort_name
-                    .as_deref()
-                    .or(other.name.as_deref())
-                    .unwrap_or("");
-                left.to_lowercase().cmp(&right.to_lowercase())
-            }
-            ItemSortBy::Name => self
-                .name
-                .as_deref()
-                .unwrap_or("")
-                .to_lowercase()
-                .cmp(&other.name.as_deref().unwrap_or("").to_lowercase()),
-            ItemSortBy::AlbumArtist => self
-                .album_artist
-                .as_deref()
-                .unwrap_or("")
-                .to_lowercase()
-                .cmp(&other.album_artist.as_deref().unwrap_or("").to_lowercase()),
-            ItemSortBy::Album => compare_text(self.album.as_deref(), other.album.as_deref()),
-            ItemSortBy::Artist => compare_text(
+                    .unwrap_or("")
+                    .to_lowercase(),
+            ),
+            Name => Text(self.name.as_deref().unwrap_or("").to_lowercase()),
+            AlbumArtist => Text(self.album_artist.as_deref().unwrap_or("").to_lowercase()),
+            Album => Text(self.album.as_deref().unwrap_or("").to_lowercase()),
+            Artist => Text(
                 self.artists
                     .as_ref()
                     .and_then(|artists| artists.first())
-                    .map(String::as_str),
-                other
-                    .artists
-                    .as_ref()
-                    .and_then(|artists| artists.first())
-                    .map(String::as_str),
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .to_lowercase(),
             ),
-            ItemSortBy::ProductionYear => self.production_year.cmp(&other.production_year),
-            ItemSortBy::Runtime => self.run_time_ticks.cmp(&other.run_time_ticks),
-            ItemSortBy::CommunityRating => {
-                let left = self.community_rating.unwrap_or(0.0);
-                let right = other.community_rating.unwrap_or(0.0);
-                left.partial_cmp(&right).unwrap_or(Ordering::Equal)
-            }
-            ItemSortBy::CriticRating => {
-                let left = self.critic_rating.unwrap_or(0.0);
-                let right = other.critic_rating.unwrap_or(0.0);
-                left.partial_cmp(&right).unwrap_or(Ordering::Equal)
-            }
-            ItemSortBy::OfficialRating => self.official_rating.cmp(&other.official_rating),
-            ItemSortBy::PremiereDate => compare_dates(
-                self.premiere_date.as_deref(),
-                other.premiere_date.as_deref(),
+            ProductionYear => Integer(self.production_year.map(i64::from)),
+            Runtime => Integer(self.run_time_ticks),
+            CommunityRating => Rating(self.community_rating.unwrap_or(0.0)),
+            CriticRating => Rating(self.critic_rating.unwrap_or(0.0)),
+            OfficialRating => OptionalText(self.official_rating.as_deref().map(Into::into)),
+            PremiereDate => Date(self.premiere_date.as_deref().map(Into::into)),
+            DateCreated => Date(self.date_created.as_deref().map(Into::into)),
+            PlayCount => Integer(Some(user_data.map_or(0, |data| i64::from(data.play_count)))),
+            DatePlayed => Date(
+                user_data
+                    .and_then(|data| data.last_played_date.as_deref())
+                    .map(Into::into),
             ),
-            ItemSortBy::DateCreated => {
-                compare_dates(self.date_created.as_deref(), other.date_created.as_deref())
-            }
-            ItemSortBy::PlayCount => {
-                let left = self.user_data.as_ref().map(|u| u.play_count).unwrap_or(0);
-                let right = other.user_data.as_ref().map(|u| u.play_count).unwrap_or(0);
-                left.cmp(&right)
-            }
-            ItemSortBy::DatePlayed => {
-                let left = self
-                    .user_data
-                    .as_ref()
-                    .and_then(|u| u.last_played_date.as_deref());
-                let right = other
-                    .user_data
-                    .as_ref()
-                    .and_then(|u| u.last_played_date.as_deref());
-                compare_dates(left, right)
-            }
+            _ => Unordered,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum MediaSortValue<'a> {
+    Integer(Option<i64>),
+    Rating(f32),
+    Text(String),
+    OptionalText(Option<std::borrow::Cow<'a, str>>),
+    Date(Option<std::borrow::Cow<'a, str>>),
+    Unordered,
+}
+
+impl MediaSortValue<'_> {
+    pub(crate) fn into_owned(self) -> MediaSortValue<'static> {
+        use MediaSortValue::*;
+        match self {
+            Integer(value) => Integer(value),
+            Rating(value) => Rating(value),
+            Text(value) => Text(value),
+            OptionalText(value) => OptionalText(value.map(|value| value.into_owned().into())),
+            Date(value) => Date(value.map(|value| value.into_owned().into())),
+            Unordered => Unordered,
+        }
+    }
+
+    pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        use MediaSortValue::*;
+        match (self, other) {
+            (Integer(left), Integer(right)) => left.cmp(right),
+            (Rating(left), Rating(right)) => left.partial_cmp(right).unwrap_or(Ordering::Equal),
+            (Text(left), Text(right)) => left.cmp(right),
+            (OptionalText(left), OptionalText(right)) => left.cmp(right),
+            (Date(left), Date(right)) => compare_dates(left.as_deref(), right.as_deref()),
             _ => Ordering::Equal,
         }
     }
 }
 
-fn compare_text(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
-    left.unwrap_or("")
-        .to_lowercase()
-        .cmp(&right.unwrap_or("").to_lowercase())
-}
-
-fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+pub(crate) fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
     match (left, right) {
         (Some(left), Some(right)) => match (
             chrono::DateTime::parse_from_rfc3339(left),
@@ -527,6 +589,8 @@ pub(crate) struct MediaStream {
     pub(crate) is_text_subtitle_stream: Option<bool>,
     pub(crate) supports_external_stream: Option<bool>,
     pub(crate) pixel_format: Option<String>,
+    pub(crate) video_range: Option<String>,
+    pub(crate) video_range_type: Option<String>,
     pub(crate) level: Option<i32>,
     pub(crate) language: Option<String>,
     pub(crate) title: Option<String>,
@@ -557,12 +621,13 @@ pub(crate) struct Chapter {
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct Person {
-    pub(crate) name: String,
-    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) id: Option<String>,
     pub(crate) role: Option<String>,
     #[serde(rename = "Type")]
-    pub(crate) person_type: String,
+    pub(crate) person_type: Option<String>,
     pub(crate) primary_image_tag: Option<String>,
+    #[serde(default, deserialize_with = "image_blur_hashes")]
     pub(crate) image_blur_hashes: Option<ImageBlurHashes>,
 }
 
@@ -578,23 +643,27 @@ pub(crate) struct GenreItem {
     pub(crate) name: String,
     pub(crate) id: String,
 }
+/// Metadata plugins supply these, and Jellyfin omits whatever they leave null.
+#[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct ExternalUrl {
-    pub(crate) name: String,
-    pub(crate) url: String,
+    pub(crate) name: Option<String>,
+    pub(crate) url: Option<String>,
 }
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct UserData {
+    pub(crate) rating: Option<f64>,
+    pub(crate) likes: Option<bool>,
     pub(crate) playback_position_ticks: i64,
     pub(crate) play_count: i32,
     pub(crate) is_favorite: bool,
     pub(crate) played: bool,
-    pub(crate) key: String,
-    pub(crate) item_id: String,
+    pub(crate) key: Option<String>,
+    pub(crate) item_id: Option<String>,
     pub(crate) played_percentage: Option<f64>,
     pub(crate) last_played_date: Option<String>,
     pub(crate) unplayed_item_count: Option<i32>,
@@ -604,3 +673,29 @@ pub(crate) type ImageTags = std::collections::HashMap<String, String>;
 
 pub(crate) type ImageBlurHashes =
     std::collections::HashMap<String, std::collections::HashMap<String, String>>;
+
+/// Jellyfin's schema allows null tags and hashes. They name no image, so they
+/// are dropped instead of failing the whole item.
+fn image_tags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ImageTags>, D::Error> {
+    let tags = Option::<HashMap<String, Option<String>>>::deserialize(d)?;
+    Ok(tags.map(without_nulls))
+}
+
+fn image_blur_hashes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ImageBlurHashes>, D::Error> {
+    let hashes =
+        Option::<HashMap<String, Option<HashMap<String, Option<String>>>>>::deserialize(d)?;
+    Ok(hashes.map(|kinds| {
+        without_nulls(kinds)
+            .into_iter()
+            .map(|(kind, hashes)| (kind, without_nulls(hashes)))
+            .collect()
+    }))
+}
+
+fn without_nulls<T>(map: HashMap<String, Option<T>>) -> HashMap<String, T> {
+    map.into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect()
+}

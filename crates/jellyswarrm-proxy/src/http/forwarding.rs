@@ -1,5 +1,4 @@
-//! Catch-all adapter: forward any client request without a dedicated route to
-//! one backend through `application::forwarding`.
+//! Catch-all adapter. Check local catalog reads before preparing an upstream request.
 use crate::{
     application::{
         self, error::ApplicationError, media_services::MediaServices, request::input::routing_error,
@@ -12,9 +11,10 @@ use axum::{
     extract::{Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 use percent_encoding::percent_decode_str;
-use tracing::error;
+use tracing::debug;
 
 #[axum::debug_handler]
 pub(crate) async fn forward(
@@ -31,23 +31,35 @@ pub(crate) async fn forward(
     if let Some(response) = super::assets::serve(&req) {
         return Ok(response.unwrap_or_else(IntoResponse::into_response));
     }
+    // Without a token only well-known anonymous endpoints may reach a backend;
+    // anything else (scanner probes, unknown paths) is answered locally (#224).
+    match super::public_routes::gate(req.uri(), req.headers(), &state.user_authorization)
+        .await
+        .map_err(ApplicationError::Storage)?
+    {
+        super::public_routes::Gate::Forward => {}
+        super::public_routes::Gate::NotFound => {
+            debug!(
+                path,
+                "Rejected unauthenticated request outside the public route list"
+            );
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        super::public_routes::Gate::Unauthorized => {
+            debug!(path, "Rejected request with an unknown token");
+            return Ok(StatusCode::UNAUTHORIZED.into_response());
+        }
+    }
 
-    let prepared = prepare(&state, req, action).await.inspect_err(|error| {
-        error!("Failed to prepare forwarded request: {error}");
-    })?;
-    let response = application::forwarding::forward(&state, prepared, response_profile).await?;
-    Ok(response.map(Body::from).into_response())
-}
-
-async fn prepare(
-    state: &MediaServices,
-    req: Request,
-    action: Option<PlaybackSessionAction>,
-) -> Result<application::forwarding::PreparedForward, ApplicationError> {
-    let input = super::incoming::collect_operation(req, state, action)
+    let input = super::incoming::collect_operation(req, &state, action)
         .await
         .map_err(routing_error)?;
-    application::forwarding::prepare(state, input, action).await
+    if let Some(value) = application::catalog::derived::try_read(&state, &input).await? {
+        return Ok(Json(value).into_response());
+    }
+    let response =
+        application::forwarding::forward(&state, input, action, response_profile).await?;
+    Ok(response.map(Body::from).into_response())
 }
 
 /// `/Sessions/*` belongs to the proxy (client sessions, remote control); only

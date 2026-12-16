@@ -22,7 +22,7 @@ To connect your Jellyfin servers to Jellyswarrm, follow these steps:
 4. Fill in the required details:  
    - **Server Name** – A friendly display name for the server.  
    - **Jellyfin URL** – The full URL to your Jellyfin server (e.g. `http://jellyfin.example.com`).  
-   - **Priority** – Determines which server takes precedence for tasks not handled by the proxy (such as theming/styling). Higher numbers = higher priority.  
+   - **Priority** – A number from 1 to 999; **higher numbers win** (a server with 50 is preferred over one with 2). When several servers could answer, Jellyswarrm prefers the one with the highest priority: it is tried first when a user signs in (including Quick Connect), it answers requests the proxy does not handle itself (such as branding and theming), and for media found on several servers it decides whose metadata is shown and which version is listed first and played by default. Servers with the same priority are ordered by name.  
    - **Streaming** – Choose `Redirect` when clients can reach that Jellyfin server directly, or `Proxy` when the stream must pass through Jellyswarrm.  
 
 5. Click **Add** to save the server.  
@@ -86,13 +86,14 @@ To manually create a user in Jellyswarrm without federation:
   <img src="./images/add_mapping.png" alt="Add Mapping" width="90%">
 </p>
 
-To manually link a user to additional server accounts (e.g. if they have different passwords or usernames on different servers):
+Once at least one server has saved admin credentials, go to **Users** and choose **Browse server accounts** to see which Jellyfin accounts are linked to local users. Search by either username, filter by server, or select **Unlinked only**. Each server loads independently using its saved admin credentials. Use **Refresh** beside a server to retry it.
 
-1. In the **Users** section, find the user you want to extend with server mappings.
-2. If the user does not yet have a mapping for a server, a dropdown menu will appear under their entry.
-3. Select the target server from the dropdown.
-4. Enter the **username** and **password** for the Jellyfin account on that server.
-5. Click **Add** to save the mapping.
+To link an existing Jellyfin account to a local user:
+
+1. Under that user’s **Add server mapping**, select **Choose server account**. The button appears when at least one server with saved admin credentials is still unmapped for this user.
+2. Choose an account to fill in the server and username. You can also enter them manually, even without server admin credentials.
+3. Review the selection and enter the Jellyfin password. Leave it blank for a passwordless account.
+4. Select **Add** to validate and save the mapping. Browsing and choosing accounts alone make no changes.
 
 Users can also link their own accounts from **Connected Servers** in the Jellyswarrm UI. For an available server, choose **Connect**, then select **Password** or **Quick Connect** in the dialog. Quick Connect displays a code to approve in an already signed-in Jellyfin client on that *backend* server, where Quick Connect must be enabled. The code is temporary; Jellyswarrm saves the resulting backend access token for future logins. If the token is revoked, choose **Reconnect** on the connected server and select either sign-in method. Expired codes or connection errors can be retried from the dialog. Jellyfin does not provide a refresh token for this flow. Existing Jellyfin app sessions may need to sign in to Jellyswarrm again to pick up a newly linked server.
 
@@ -108,6 +109,27 @@ To remove a user or unlink a specific server mapping, simply press the **Delete*
 
 When deleting a user, you can optionally choose to **Delete from all servers**, which will attempt to remove the user account from all connected Jellyfin instances where the admin has access.  
 
+
+## Browsing and refreshing libraries
+
+**My Media** shows each mapped server separately. Recently viewed folders and
+counts appear when the page opens. Uncached servers load independently, and
+opening a folder loads its first 20 items. An unavailable count is omitted.
+
+The admin **Libraries** page shows saved groups and discovered libraries
+immediately. A background check looks for changes. Choose **Refresh libraries**
+to request a fresh inventory from every backend. Only a successful inventory
+from a server administrator can remove missing libraries from the shared
+admin board. Mapped accounts contribute only the folders they can see.
+
+For each viewer, automatic and manual groups use the latest complete folder
+list fetched with that viewer’s account on each server. A successful empty
+list removes that server’s folders for the viewer. A failed request keeps the
+last known list. Filtered results cannot erase folders from a complete list.
+
+Both pages use library notifications from active Jellyfin sessions. Changes
+appear on the next request. Without notifications, the next request after
+30 seconds checks again. Reload an open page to see the latest results.
 
 ## Global Settings  
 

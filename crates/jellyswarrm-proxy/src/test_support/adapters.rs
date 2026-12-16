@@ -46,27 +46,33 @@ impl AdapterFixture {
             media.media_storage.clone(),
             media.url_selection.clone(),
         );
+        let mapping_authenticator = MappingAuthenticator::new(
+            media.user_authorization.clone(),
+            client.clone(),
+            credentials.password(),
+        );
         let sessions = application::client_sessions::SessionOperations::new(
             media.user_authorization.clone(),
             media.client_sessions.clone(),
             syncplay.clone(),
             media.services.config.clone(),
             access.clone(),
+            mapping_authenticator.clone(),
         );
         let syncplay_operations =
             application::syncplay::SyncPlayOperations::new(syncplay.clone(), access);
-        let mapping_authenticator = MappingAuthenticator::new(
-            media.user_authorization.clone(),
-            client.clone(),
-            credentials.password(),
-        );
         let quick_connect = QuickConnectStorage::new();
         let configuration = crate::config::service::ConfigurationService::new(
             media.config.clone(),
             crate::config::Paths::temporary(),
         );
+        let library_views = crate::application::library_views::LibraryViews::new(
+            media.catalog_snapshots.clone(),
+            media.virtual_library_service.clone(),
+            media.user_authorization.clone(),
+            mapping_authenticator.clone(),
+        );
         let management = ManagementState {
-            reqwest_client: client.clone(),
             user_authorization: media.user_authorization.clone(),
             server_storage: media.server_storage.clone(),
             virtual_library_service: media.virtual_library_service.clone(),
@@ -90,11 +96,18 @@ impl AdapterFixture {
                 media.playback_registry.clone(),
                 media.catalog_snapshots.clone(),
             ),
+            library_views: library_views.clone(),
             library_administration: LibraryAdministration::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
                 media.virtual_library_service.clone(),
-                mapping_authenticator.clone(),
+                library_views,
+                (&credentials.password()).into(),
+                client.clone(),
+            ),
+            user_administration: crate::application::admin::users::UserAdministration::new(
+                media.server_storage.clone(),
+                media.user_authorization.clone(),
                 (&credentials.password()).into(),
                 client.clone(),
             ),

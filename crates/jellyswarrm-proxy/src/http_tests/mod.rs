@@ -34,6 +34,7 @@ macro_rules! scenario_test {
 mod access;
 mod bodies;
 mod catalog;
+mod client_auth;
 mod composition;
 mod coverage;
 mod discovery;
@@ -41,6 +42,7 @@ mod editing;
 mod headers;
 mod hls;
 mod kodi;
+mod latency;
 mod live_tv;
 mod mutations;
 mod pipeline;
@@ -48,6 +50,7 @@ mod preferences;
 mod resources;
 mod sessions;
 pub(crate) mod support;
+mod unauthenticated;
 
 use crate::{config::MediaStreamingMode, protocol::authorization::Authorization};
 use axum::http::StatusCode;

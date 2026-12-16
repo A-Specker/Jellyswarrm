@@ -29,6 +29,17 @@ pub(crate) use auth::Backend;
 #[folder = "src/ui/resources/"]
 struct Resources;
 
+/// Standard HTML response for management pages and fragments.
+fn render<T: askama::Template>(template: T) -> Response {
+    match template.render() {
+        Ok(html) => axum::response::Html(html).into_response(),
+        Err(error) => {
+            tracing::error!(template = std::any::type_name::<T>(), %error, "Failed to render template");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
+        }
+    }
+}
+
 async fn require_admin(
     AuthenticatedUser(user): AuthenticatedUser,
     req: axum::extract::Request,
@@ -59,11 +70,19 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route("/users", get(admin::users::users_page))
         .route("/users", post(admin::users::add_user))
         .route("/users/list", get(admin::users::get_user_list))
+        .route(
+            "/users/discovered/{server_id}",
+            get(admin::users::get_discovered_users),
+        )
         .route("/users/{id}/delete", post(admin::users::delete_user))
         .route("/users/mappings", post(admin::users::add_mapping))
         .route(
             "/users/{user_id}/mappings/{mapping_id}",
             axum::routing::delete(admin::users::delete_mapping),
+        )
+        .route(
+            "/users/{user_id}/login-screen",
+            axum::routing::patch(admin::users::set_login_screen_visibility),
         )
         .route(
             "/users/{user_id}/sessions",
@@ -93,6 +112,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             axum::routing::delete(admin::servers::delete_server_admin),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
+        .route("/libraries/check", get(admin::libraries::check_libraries))
         .route(
             "/libraries/list",
             get(admin::libraries::library_groups_list),

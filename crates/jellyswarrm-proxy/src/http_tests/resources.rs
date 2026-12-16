@@ -119,11 +119,20 @@ async fn resource_contract(route: &str) {
     }
     let headers = format!("{:?}", requests[0].headers);
     assert!(headers.contains(&format!("backend-token-{owner}")));
-    assert!(!headers.contains(&f.user.virtual_key));
+    assert!(!headers.contains(&f.user.fixture_token));
 }
 
 #[tokio::test]
 async fn download_without_range_streams_before_upstream_finishes() {
+    streaming_item_resource("Download").await;
+}
+
+#[tokio::test]
+async fn original_file_streams_before_upstream_finishes() {
+    streaming_item_resource("File").await;
+}
+
+async fn streaming_item_resource(resource: &str) {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -149,7 +158,7 @@ async fn download_without_range_streams_before_upstream_finishes() {
         socket.write_all(b"done").await.unwrap();
     });
     Mock::given(method("GET"))
-        .and(path(format!("/Items/{original}/Download")))
+        .and(path(format!("/Items/{original}/{resource}")))
         .and(header("accept-encoding", "identity"))
         .respond_with(
             ResponseTemplate::new(307).insert_header("Location", format!("http://{address}/file")),
@@ -162,7 +171,7 @@ async fn download_without_range_streams_before_upstream_finishes() {
         Duration::from_secs(5),
         f.request(
             reqwest::Method::GET,
-            &format!("/Items/{}/Download", f.items[1]),
+            &format!("/Items/{}/{resource}", f.items[1]),
             &f.user,
             "tv",
         )
