@@ -1,5 +1,5 @@
 //! Canonicalize legacy backend identity data before normal SQL migrations run.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet}; // fork(startup-perf): HashSet
 
 use anyhow::{anyhow, Context, Result};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
@@ -9,6 +9,7 @@ use crate::servers::url::ServerUrl;
 #[derive(Debug, Clone)]
 struct LegacyServer {
     id: i64,
+    url: String, // fork(startup-perf)
     canonical_url: String,
 }
 
@@ -60,13 +61,16 @@ pub(crate) async fn canonicalize_legacy_server_identity(pool: &SqlitePool) -> Re
 
     if table_exists(&mut tx, "media_mappings").await? {
         let has_server_id = column_exists(&mut tx, "media_mappings", "server_id").await?;
-        canonicalize_media_mappings(
-            &mut tx,
-            has_server_id,
-            &canonical_server_ids,
-            &canonical_server_urls,
-        )
-        .await?;
+        // fork(startup-perf): skip the full rewrite when every mapping is already canonical.
+        if !has_server_id || !media_mappings_are_canonical(&mut tx, &servers).await? {
+            canonicalize_media_mappings(
+                &mut tx,
+                has_server_id,
+                &canonical_server_ids,
+                &canonical_server_urls,
+            )
+            .await?;
+        }
     }
 
     if table_exists(&mut tx, "authorization_sessions").await?
@@ -139,7 +143,11 @@ async fn load_servers(tx: &mut Transaction<'_, Sqlite>) -> Result<Vec<LegacyServ
                 format!("Invalid server URL in database for server id {id}: {url}")
             })?;
 
-            Ok(LegacyServer { id, canonical_url })
+            Ok(LegacyServer {
+                id,
+                url, // fork(startup-perf)
+                canonical_url,
+            })
         })
         .collect()
 }
@@ -335,6 +343,45 @@ async fn retire_duplicate_mapping_sessions(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+// fork(startup-perf): fork-only startup fast path.
+/// Whether every media mapping already points at a canonical, unique server.
+///
+/// This runs on every startup and the table can hold millions of rows, so the
+/// common "nothing to do" case must not load or rewrite them. Duplicates need no
+/// check: the migration that added `server_id` also made
+/// `(original_media_id, server_id)` unique.
+async fn media_mappings_are_canonical(
+    tx: &mut Transaction<'_, Sqlite>,
+    servers: &[LegacyServer],
+) -> Result<bool> {
+    let unique_urls = servers
+        .iter()
+        .map(|server| server.canonical_url.as_str())
+        .collect::<HashSet<_>>();
+    if unique_urls.len() != servers.len()
+        || servers
+            .iter()
+            .any(|server| server.url != server.canonical_url)
+    {
+        return Ok(false);
+    }
+
+    let has_stale_mapping = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM media_mappings
+            LEFT JOIN servers ON servers.id = media_mappings.server_id
+            WHERE servers.id IS NULL OR servers.url <> media_mappings.server_url
+        )
+        "#,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(!has_stale_mapping)
 }
 
 async fn canonicalize_media_mappings(
@@ -676,5 +723,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(media_count, 1);
+    }
+
+    // fork(startup-perf)
+    #[tokio::test]
+    async fn current_media_mappings_are_only_rewritten_when_stale() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for statement in [
+            "CREATE TABLE servers (id INTEGER PRIMARY KEY, url TEXT NOT NULL)",
+            "CREATE TABLE media_mappings (id INTEGER PRIMARY KEY, original_media_id TEXT NOT NULL, server_id INTEGER, server_url TEXT NOT NULL, UNIQUE(original_media_id, server_id))",
+            "CREATE TABLE writes (id INTEGER)",
+            "CREATE TRIGGER log_writes AFTER UPDATE ON media_mappings BEGIN INSERT INTO writes VALUES (NEW.id); END",
+            "INSERT INTO servers VALUES (1, 'https://one.example'), (2, 'https://two.example')",
+            "INSERT INTO media_mappings VALUES (1, 'a', 1, 'https://one.example'), (2, 'a', 2, 'https://two.example')",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let writes = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM writes");
+
+        canonicalize_legacy_server_identity(&pool).await.unwrap();
+        assert_eq!(writes().fetch_one(&pool).await.unwrap(), 0);
+
+        sqlx::query("UPDATE media_mappings SET server_url = 'https://stale.example' WHERE id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        canonicalize_legacy_server_identity(&pool).await.unwrap();
+        let url: String = sqlx::query_scalar("SELECT server_url FROM media_mappings WHERE id = 2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(url, "https://two.example");
     }
 }
