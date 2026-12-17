@@ -746,6 +746,56 @@ async fn android_tv_upgrade_replaces_only_the_earlier_android_tv_login() {
     }
 }
 
+#[tokio::test]
+async fn only_admins_can_queue_a_catalog_pass() {
+    use reqwest::header::{COOKIE, SET_COOKIE};
+    let f = Fixture::new().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let ui = format!("{}/ui", f.url);
+    let endpoint = format!("{ui}/settings/catalog/preload");
+    assert!(client
+        .post(&endpoint)
+        .header("HX-Request", "true")
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_redirection());
+    for (name, password) in [("alice", "password"), ("admin", "jellyswarrm")] {
+        let login = client
+            .post(format!("{ui}/login"))
+            .form(&[("username", name), ("password", password)])
+            .send()
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()?.split(';').next())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let post = || client.post(&endpoint).header(COOKIE, &cookie);
+        let warm = || post().header("HX-Request", "true").send();
+        if name == "alice" {
+            assert_eq!(warm().await.unwrap().status(), StatusCode::FORBIDDEN);
+            continue;
+        }
+        assert_eq!(
+            post().send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        // The router fixture has no running worker, so the first request
+        // stays queued until the fixture is dropped.
+        assert_eq!(warm().await.unwrap().status(), StatusCode::ACCEPTED);
+        let repeated = warm().await.unwrap().text().await.unwrap();
+        assert!(repeated.contains("already queued"));
+    }
+}
+
 /// Cookie sessions belong to the management UI only: its login still works
 /// through the production router, and client API responses carry no session.
 #[tokio::test]

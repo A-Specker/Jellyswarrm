@@ -10,6 +10,7 @@ use serde::Deserialize;
 use tracing::error;
 
 use crate::{
+    application::media_services::MediaServices,
     config::service::{ConfigurationError, SettingsUpdate},
     http::state::SettingsState,
 };
@@ -23,6 +24,7 @@ pub(crate) struct SettingsPageTemplate {
 #[derive(Template)]
 #[template(path = "admin/settings_form.html")]
 pub(crate) struct SettingsFormTemplate {
+    pub(crate) catalog_auto_preload: bool,
     pub(crate) server_id: String,
     pub(crate) public_address: String,
     pub(crate) server_name: String,
@@ -43,6 +45,7 @@ pub(crate) async fn settings_page(State(state): State<SettingsState>) -> impl In
 pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl IntoResponse {
     let cfg = state.settings.read().await;
     let form = SettingsFormTemplate {
+        catalog_auto_preload: cfg.catalog_auto_preload,
         server_id: cfg.server_id.clone(),
         public_address: cfg.public_address.clone(),
         server_name: cfg.server_name.clone(),
@@ -57,6 +60,8 @@ pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl In
 
 #[derive(Deserialize)]
 pub(crate) struct SaveForm {
+    // Older clients omit the select. Preserve the existing setting in that case.
+    pub(crate) catalog_auto_preload: Option<bool>,
     pub(crate) public_address: String,
     pub(crate) server_name: String,
     // When the checkbox is unchecked the field is absent; default to false.
@@ -77,6 +82,7 @@ pub(crate) async fn save_settings(
     let save_result = state
         .configuration
         .save(SettingsUpdate {
+            catalog_auto_preload: form.catalog_auto_preload,
             public_address: form.public_address,
             server_name: form.server_name,
             include_server_name_in_media: form.include_server_name_in_media,
@@ -98,6 +104,31 @@ pub(crate) async fn save_settings(
     }
 
     settings_form(State(state)).await.into_response()
+}
+
+/// Queue the existing worker. This handler never runs the pass itself.
+pub(crate) async fn preload_catalog(
+    State(state): State<MediaServices>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if headers
+        .get("hx-request")
+        .is_none_or(|value| value != "true")
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let cache = &state.catalog_snapshots;
+    if !cache.caching_enabled() {
+        return Html("Catalog caching is disabled. No warm-up was started.").into_response();
+    }
+    if !cache.request_preload() {
+        return Html("A catalog warm-up is already queued or running.").into_response();
+    }
+    (
+        StatusCode::ACCEPTED,
+        Html("Catalog warm-up queued. Check the proxy logs for completion."),
+    )
+        .into_response()
 }
 
 pub(crate) async fn reload_config(State(state): State<SettingsState>) -> impl IntoResponse {
@@ -126,6 +157,7 @@ mod tests {
 
     fn form(prefer_best_version: bool) -> SettingsFormTemplate {
         SettingsFormTemplate {
+            catalog_auto_preload: true,
             server_id: "server".to_string(),
             public_address: "http://localhost:8096".to_string(),
             server_name: "Jellyswarrm".to_string(),
@@ -135,6 +167,16 @@ mod tests {
             prefer_best_version,
             ui_route: "admin".to_string(),
         }
+    }
+
+    #[test]
+    fn settings_form_reflects_manual_mode() {
+        let mut settings = form(false);
+        settings.catalog_auto_preload = false;
+        let html = settings.render().unwrap();
+        assert!(html.contains(r#"name="catalog_auto_preload""#));
+        assert!(html.contains(r#"value="false" selected"#));
+        assert!(html.contains("/admin/settings/catalog/preload"));
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub(crate) async fn run(state: MediaServices) {
     if !state.catalog_snapshots.caching_enabled() {
         return;
     }
+    let control = &state.catalog_snapshots.preload_busy;
+    let mut requests = control.subscribe();
     let mut indexer = Indexer::default();
     let mut changes = state.user_authorization.library_changes.subscribe();
     // Check cheap local signals frequently. Avoid cycling large evicted
@@ -39,37 +41,65 @@ pub(crate) async fn run(state: MediaServices) {
     let mut previous = Vec::new();
     let mut due = Instant::now();
     loop {
-        let mut sources = Vec::new();
-        if let Ok(servers) = state.server_storage.list_servers().await {
-            for server in servers {
-                if state
-                    .server_storage
-                    .server_status(server.id)
-                    .await
-                    .is_healthy()
-                {
-                    sources.push((
-                        server.id,
-                        state.catalog_snapshots.library_revision(server.id),
-                    ));
-                }
-            }
-        }
-        if sources != previous || Instant::now() >= due {
+        let automatic = state.config.read().await.catalog_auto_preload;
+        let mut scheduled = false;
+        if automatic {
+            let sources = healthy_sources(&state).await;
+            scheduled = sources != previous || Instant::now() >= due;
             previous = sources;
+        } else {
+            // Release temporary backend credentials instead of retaining them
+            // until the next manual run, which may be weeks away.
+            indexer.logins.clear();
+            previous.clear();
+        }
+
+        let requested = *requests.borrow_and_update();
+        if requested || scheduled {
+            control.send_replace(true);
+            let started = Instant::now();
+            tracing::info!(requested, "Catalog preload started");
             if let Err(error) = indexer.pass(&state).await {
                 tracing::warn!(%error, "Could not enumerate catalog viewers");
             }
+            if !state.config.read().await.catalog_auto_preload {
+                indexer.logins.clear();
+            }
             due = Instant::now() + state.catalog_snapshots.preload_interval();
+            tracing::info!(elapsed = ?started.elapsed(), "Catalog preload finished");
+            control.send_replace(false);
         }
+
         tokio::select! {
+            // A request can arrive between checking the flag and waiting.
+            _ = requests.wait_for(|pending| *pending) => {}
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-            _ = changes.recv() => {
+            _ = changes.recv(), if automatic => {
                 while changes.try_recv().is_ok() {}
                 due = Instant::now();
             }
         }
     }
+}
+
+async fn healthy_sources(state: &MediaServices) -> Vec<(crate::domain::ids::ServerId, u64)> {
+    let mut sources = Vec::new();
+    if let Ok(servers) = state.server_storage.list_servers().await {
+        for server in servers {
+            if state
+                .server_storage
+                .server_status(server.id)
+                .await
+                .is_healthy()
+            {
+                sources.push((
+                    server.id,
+                    state.catalog_snapshots.library_revision(server.id),
+                ));
+            }
+        }
+    }
+    sources
 }
 
 impl Indexer {
@@ -284,6 +314,54 @@ mod tests {
     use super::*;
     use serde_json::json;
     use wiremock::{matchers::path, Mock, ResponseTemplate};
+
+    #[test]
+    fn a_disabled_cache_rejects_warmups() {
+        let cache =
+            super::super::snapshots::CatalogSnapshots::new(crate::config::CatalogCacheSettings {
+                max_bytes: 0,
+                ..Default::default()
+            });
+        assert!(!cache.request_preload());
+        assert!(!*cache.preload_busy.borrow());
+    }
+
+    #[tokio::test]
+    async fn manual_mode_waits_for_one_request_and_ignores_library_events() {
+        let (state, _, _, _backends) = super::super::tests::setup().await;
+        state.config.write().await.catalog_auto_preload = false;
+        let cache = &state.catalog_snapshots;
+        let mut progress = cache.preload_busy.subscribe();
+        let changes = &state.user_authorization.library_changes;
+        let worker = run(state.services.clone());
+        tokio::pin!(worker);
+
+        // Drive the real worker without leaving a detached task. Neither
+        // startup nor a library notification should even enumerate users.
+        let idle = Duration::from_millis(50);
+        assert!(tokio::time::timeout(idle, &mut worker).await.is_err());
+        let _ = changes.send(("viewer".to_string(), None));
+        assert!(tokio::time::timeout(idle, &mut worker).await.is_err());
+        assert!(!progress.has_changed().unwrap());
+
+        assert!(cache.request_preload());
+        assert!(!cache.request_preload());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut worker => panic!("worker stopped"),
+                result = progress.wait_for(|busy| !*busy) => drop(result.unwrap()),
+            }
+        })
+        .await
+        .unwrap();
+        // Remain idle through two more timer ticks after the manual pass.
+        tokio::time::pause();
+        assert!(tokio::time::timeout(Duration::from_secs(65), &mut worker)
+            .await
+            .is_err());
+        assert!(!progress.has_changed().unwrap());
+        assert!(cache.request_preload());
+    }
 
     #[tokio::test]
     async fn a_refreshed_root_warms_new_folders_in_the_same_pass() {

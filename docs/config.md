@@ -39,13 +39,36 @@ The table below lists all available configuration options:
 | `preserve_upstream_device_ids` | `false` | `JELLYSWARRM_PRESERVE_UPSTREAM_DEVICE_IDS` | Set to `true` and restart if a backend requires approved client device IDs. By default each login gets its own backend device ID. With preservation enabled, Jellyfin can revoke an earlier backend token when the same device signs in again. |
 | `merge_libraries` | `true` | `JELLYSWARRM_MERGE_LIBRARIES` | Merge libraries with matching names across servers into virtual libraries. When caching is enabled, background refreshes reuse verified source results and fetch changed sources again. |
 | `deduplicate_media` | `true` | `JELLYSWARRM_DEDUPLICATE_MEDIA` | Merge matching movies, series, seasons, episodes, music artists, albums and tracks across servers. Music uses MusicBrainz artist, release and track IDs. When a track ID is missing, the recording ID is matched within its release when known. Titles alone never merge items. Also merges the home feeds: *Recently Added*, *Continue Watching* (resumes from the most recently played version) and *Next Up* (one entry per matched show, at the furthest episode any server reports). Legacy key `deduplicate_movies` / env `JELLYSWARRM_DEDUPLICATE_MOVIES` still loads. |
+| `catalog_auto_preload` | `true` | `JELLYSWARRM_CATALOG_AUTO_PRELOAD` | Set to `false` for manual preloading. Both modes keep the configured cache and serve client requests normally. Change this in Settings or reload the TOML file. |
 | `catalog_cache_size_mb` | `256` | `JELLYSWARRM_CATALOG_CACHE_SIZE_MB` | Estimated cache memory budget in MiB for library listings. Item data is stored once and shared by every user's listings, so another user's listing mostly adds their watched state. The budget includes compressed per-source results used to refresh merged listings. A separate filter and detail cache uses up to 1/32 of this budget, capped at 16 MiB. Active scans and the separately bounded 30-second My Media and admin discovery caches use additional memory. `0` disables automatic catalog preloading, catalog caching and management library caching. Requires a restart. |
-| `catalog_cache_fresh_secs` | `300` | `JELLYSWARRM_CATALOG_CACHE_FRESH_SECS` | Seconds before a listing is due for a background check. Saved user mappings allow preloading the media and search indexes, single-server and merged library grids and filters before client login. The worker revisits standard listings every 30–300 seconds and checks for backend notifications every 30 seconds. Complete recursive inventories can skip a scan when backend events or change probes show no updates. Each source gets a full scan at the first scheduled check after 30 minutes. Requires a restart. |
+| `catalog_cache_fresh_secs` | `300` | `JELLYSWARRM_CATALOG_CACHE_FRESH_SECS` | Seconds before a listing is due for a background check. Saved user mappings allow preloading the media and search indexes, single-server and merged library grids and filters before client login. In automatic mode the worker revisits standard listings every 30–300 seconds and checks for backend notifications every 30 seconds. Complete recursive inventories can skip a scan when backend events or change probes show no updates. After 30 minutes the next applicable inventory refresh scans the source again. Requires a restart. |
 | `catalog_cache_max_age_secs` | `604800` | `JELLYSWARRM_CATALOG_CACHE_MAX_AGE_SECS` | Maximum age in seconds for a cached listing, including time spent on disk. A restart preserves the original expiration. Before expiration, a listing can be served while it refreshes in the background. At least `catalog_cache_fresh_secs`. Requires a restart. |
 | `catalog_cache_disk_mb` | `1024` | `JELLYSWARRM_CATALOG_CACHE_DISK_MB` | Disk budget in MiB for library listings kept in `<data>/cache/catalog`, so they load instantly after a restart. Listings are compressed and contain no credentials. `0` keeps listings in memory only. Requires a restart. |
 | `prefer_best_version` | `false` | `JELLYSWARRM_PREFER_BEST_VERSION` | With `deduplicate_media`, preselect the highest-quality version when opening a merged item. Video versions are ranked by resolution, HDR format, then bitrate in 5 Mbit/s steps. Audio-only streams are ranked by bitrate. Selecting a specific version keeps that version first. Playback started without a version (for example from the home screen) uses the preselected version, unless it resumes the position of another version, the user started another version of the item before, or is continuing a series on the same device. |
 
 ---
+
+### Manual catalog preloading
+
+On a small host, choose **Settings → Catalog preloading → Manual** and save.
+To start a new deployment in manual mode, set `JELLYSWARRM_CATALOG_AUTO_PRELOAD=false`
+or put `catalog_auto_preload = false` at the top level of `jellyswarrm.toml`.
+An environment override wins at startup and on **Reload From Disk**.
+Switching mode leaves an active pass to finish. The worker checks for mode changes
+at least every 30 seconds while idle.
+
+Manual mode skips proactive inventory work at startup, on timers, after library
+notifications and when servers return. **Warm catalog once** requests a single
+pass for mapped users on healthy servers. It reuses fresh listings. It neither
+clears the cache nor schedules another pass. A second click while queued or
+running has no effect. Watch for `Catalog preload started` and `Catalog preload
+finished` in the proxy logs. Check warnings for individual failures.
+
+Run the pass during a quiet period, for example after a large import or every
+four weeks. The first client to open an uncached library may wait longer.
+Ordinary reads can still refresh stale data, and access changes still invalidate
+listings. The default seven-day maximum age and cache eviction still apply.
+With `catalog_cache_size_mb = 0`, both automatic and manual preloading are off.
 
 ### Catalog memory
 

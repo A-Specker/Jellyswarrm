@@ -84,6 +84,7 @@ impl CatalogCacheSettings {
 
 #[derive(Clone)]
 pub(crate) struct RuntimeSettings {
+    pub(crate) catalog_auto_preload: bool,
     pub(crate) server_id: String,
     pub(crate) public_address: String,
     pub(crate) server_name: String,
@@ -164,6 +165,7 @@ impl AppConfig {
 
     pub(crate) fn runtime_settings(&self) -> RuntimeSettings {
         RuntimeSettings {
+            catalog_auto_preload: self.catalog_auto_preload,
             server_id: self.server_id.clone(),
             public_address: self.public_address.clone(),
             server_name: self.server_name.clone(),
@@ -177,6 +179,7 @@ impl AppConfig {
     }
 
     pub(super) fn publish_runtime_settings(&mut self, settings: RuntimeSettings) {
+        self.catalog_auto_preload = settings.catalog_auto_preload;
         self.server_id = settings.server_id;
         self.public_address = settings.public_address;
         self.server_name = settings.server_name;

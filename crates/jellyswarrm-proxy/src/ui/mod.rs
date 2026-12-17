@@ -140,6 +140,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route("/settings/form", get(admin::settings::settings_form))
         .route("/settings/save", post(admin::settings::save_settings))
         .route("/settings/reload", post(admin::settings::reload_config))
+        .route(
+            "/settings/catalog/preload",
+            post(admin::settings::preload_catalog),
+        )
         .merge(viewer::routes()) // fork(viewer)
         .route_layer(middleware::from_fn(require_admin));
 

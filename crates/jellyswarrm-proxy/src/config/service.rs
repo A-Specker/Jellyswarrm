@@ -8,6 +8,7 @@ use super::AppConfig;
 /// Settings supported by the administrative edit operation. Listener, routing,
 /// transport and encryption settings are intentionally not part of this input.
 pub(crate) struct SettingsUpdate {
+    pub(crate) catalog_auto_preload: Option<bool>,
     pub(crate) public_address: String,
     pub(crate) server_name: String,
     pub(crate) include_server_name_in_media: bool,
@@ -82,6 +83,9 @@ impl ConfigurationService {
                 next.auto_create_users_on_login = update.auto_create_users_on_login;
                 next.deduplicate_media = update.deduplicate_media;
                 next.prefer_best_version = update.prefer_best_version;
+                if let Some(automatic) = update.catalog_auto_preload {
+                    next.catalog_auto_preload = automatic;
+                }
             },
             persist,
         )
@@ -148,6 +152,7 @@ mod tests {
 
     fn update() -> SettingsUpdate {
         SettingsUpdate {
+            catalog_auto_preload: None,
             public_address: " https://proxy.example ".into(),
             server_name: " New name ".into(),
             include_server_name_in_media: false,
@@ -155,6 +160,23 @@ mod tests {
             deduplicate_media: true,
             prefer_best_version: true,
         }
+    }
+
+    #[tokio::test]
+    async fn manual_preload_survives_old_forms_and_reload() {
+        let paths = super::super::Paths::temporary();
+        let current = Arc::new(RwLock::new(AppConfig::default()));
+        let service = ConfigurationService::new(current.clone(), paths.clone());
+        let mut manual = update();
+        manual.catalog_auto_preload = Some(false);
+        service.save(manual).await.unwrap();
+        service.save(update()).await.unwrap();
+        let saved: AppConfig =
+            toml::from_str(&std::fs::read_to_string(paths.config).unwrap()).unwrap();
+        assert!(!saved.catalog_auto_preload);
+        current.write().await.catalog_auto_preload = true;
+        service.reload_with(move |_| Ok(saved)).await.unwrap();
+        assert!(!current.read().await.catalog_auto_preload);
     }
 
     #[tokio::test(flavor = "current_thread")]

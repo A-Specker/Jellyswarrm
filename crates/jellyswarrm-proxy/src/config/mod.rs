@@ -123,6 +123,10 @@ fn default_deduplicate_media() -> bool {
     true
 }
 
+fn default_catalog_auto_preload() -> bool {
+    true
+}
+
 /// About the real memory the former 64 MiB JSON budget allowed: a parsed
 /// JSON listing used roughly four times its serialized size.
 fn default_catalog_cache_size_mb() -> u64 {
@@ -245,6 +249,11 @@ define_fallback_deserializer!(
     deserialize_deduplicate_media,
     bool,
     default_deduplicate_media
+);
+define_fallback_deserializer!(
+    deserialize_catalog_auto_preload,
+    bool,
+    default_catalog_auto_preload
 );
 define_fallback_deserializer!(
     deserialize_catalog_cache_size_mb,
@@ -372,6 +381,13 @@ pub(crate) struct AppConfig {
     )]
     pub(crate) deduplicate_media: bool,
 
+    /// Warm mapped viewers proactively. Manual passes and client reads are independent.
+    #[serde(
+        default = "default_catalog_auto_preload",
+        deserialize_with = "deserialize_catalog_auto_preload"
+    )]
+    pub(crate) catalog_auto_preload: bool,
+
     /// Memory budget for cached catalog listings, in MiB of estimated retained
     /// memory. Items shared between listings count once. 0 disables the cache.
     #[serde(
@@ -437,6 +453,7 @@ impl Default for AppConfig {
             preserve_upstream_device_ids: false,
             merge_libraries: default_merge_libraries(),
             deduplicate_media: default_deduplicate_media(),
+            catalog_auto_preload: default_catalog_auto_preload(),
             catalog_cache_size_mb: default_catalog_cache_size_mb(),
             catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
@@ -477,6 +494,7 @@ impl fmt::Debug for AppConfig {
                 &self.auto_create_users_on_login,
             )
             .field("deduplicate_media", &self.deduplicate_media)
+            .field("catalog_auto_preload", &self.catalog_auto_preload)
             .field("catalog_cache_size_mb", &self.catalog_cache_size_mb)
             .field("catalog_cache_fresh_secs", &self.catalog_cache_fresh_secs)
             .field(
@@ -692,6 +710,18 @@ mod tests {
             .unwrap()
             .try_deserialize()
             .unwrap()
+    }
+
+    #[test]
+    fn preloading_is_independent_of_cache_capacity() {
+        let defaults = from_environment(&[]);
+        assert!(defaults.catalog_auto_preload);
+        let manual = from_environment(&[("JELLYSWARRM_CATALOG_AUTO_PRELOAD", "false")]);
+        assert!(!manual.runtime_settings().catalog_auto_preload);
+        assert_eq!(
+            manual.startup_config().catalog_cache,
+            defaults.startup_config().catalog_cache
+        );
     }
 
     #[test]
