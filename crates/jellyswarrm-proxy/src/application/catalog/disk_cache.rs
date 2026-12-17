@@ -235,12 +235,11 @@ impl DiskCache {
         if header.key != target.key || age >= max_age {
             return Ok(None);
         }
-        // Parsing from memory is about twice as fast as from a reader, and
-        // the compressed form keeps the buffer short-lived.
-        let mut items = Vec::new();
-        reader.read_to_end(&mut items)?;
+        // The zstd decoder yields uncompressed JSON. Keep the buffered
+        // reader (including any bytes it read ahead past the header) and
+        // intern one batch at a time instead of retaining a second full copy.
         store
-            .read_listing(header.envelope, &items)
+            .read_listing(header.envelope, reader)
             .map(|listing| Some((listing, max_age - age)))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
     }

@@ -23,6 +23,12 @@
       <input type="checkbox" role="switch" name="prefer_best_version" value="true" aria-describedby="prefer-best-version-help" {% if prefer_best_version %}checked{% endif %}>
     </label>
     <small id="prefer-best-version-help" class="setting-help">Ranks video versions by resolution, HDR format and bitrate. Audio-only streams are ranked by bitrate. Starting an item without choosing a version, for example from the home screen, plays that best version unless you started another version of it before.</small>
+    <label for="catalog-preload">Catalog preloading</label>
+    <select id="catalog-preload" name="catalog_auto_preload" aria-describedby="catalog-help">
+      <option value="true"{% if catalog_auto_preload %} selected{% endif %}>Automatic</option>
+      <option value="false"{% if !catalog_auto_preload %} selected{% endif %}>Manual</option>
+    </select>
+    <small id="catalog-help" class="setting-help">Manual keeps the cache and skips proactive scans of mapped libraries. Browsing can still fetch missing or outdated listings. Save to apply. A pass in progress will finish.</small>
   </fieldset>
   <div style="display:flex; gap:.5rem;">
     <button type="submit">Save</button>
@@ -31,3 +37,11 @@
   </div>
   <p style="font-size:.75rem; opacity:.7; margin-top:.5rem;">Edits persist to TOML.</p>
 </form>
+<section aria-labelledby="warm-catalog-heading">
+  <h3 id="warm-catalog-heading">Warm the catalog</h3>
+  <p>Prepare listings for mapped users once. Large libraries can use substantial memory. Run this when the server is quiet.</p>
+  <button type="button" class="secondary" hx-post="/{{ ui_route }}/settings/catalog/preload"
+          hx-target="#catalog-result" hx-disabled-elt="this"
+          hx-confirm="Warm all mapped libraries now? This can temporarily increase memory and network use.">Warm catalog once</button>
+  <p id="catalog-result" role="status"></p>
+</section>

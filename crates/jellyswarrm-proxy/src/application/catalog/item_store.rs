@@ -1446,12 +1446,12 @@ impl ItemStore {
     pub(super) fn read_listing(
         self: &Arc<Self>,
         envelope: Option<Map<String, Value>>,
-        items: &[u8],
+        items: impl std::io::Read,
     ) -> Result<StoredListing, ApplicationError> {
         use serde::de::DeserializeSeed;
         let mut listing = StoredListing::new(self.clone());
         listing.envelope = envelope;
-        let mut deserializer = serde_json::Deserializer::from_slice(items);
+        let mut deserializer = serde_json::Deserializer::from_reader(items);
         ItemsSeed(&mut listing)
             .deserialize(&mut deserializer)
             .and_then(|()| deserializer.end())
@@ -1529,6 +1529,28 @@ mod tests {
             "ImageBlurHashes": {"Primary": {"4f2a": "hash"}},
             "UserData": {"Played": played, "Key": format!("key-{id}"), "PlayCount": u8::from(played)},
         })
+    }
+
+    #[test]
+    fn restores_in_batches_and_releases_records_on_late_errors() {
+        use std::io::{BufReader, Cursor, Read};
+
+        let store = Arc::new(ItemStore::default());
+        let rows: Vec<_> = (0..=CHUNK).map(|i| json!({"Id": i.to_string()})).collect();
+        let data = serde_json::to_vec(&rows).unwrap();
+        let items = BufReader::with_capacity(17, Cursor::new(&data));
+        let listing = store.read_listing(None, items).unwrap();
+        assert_eq!(listing.page(all()), Value::Array(rows));
+        drop(listing);
+        assert_eq!(store.stats().records, 0);
+
+        // A whole batch has been interned before either error is detected.
+        let truncated = Cursor::new(&data).take((data.len() - 1) as u64);
+        assert!(store.read_listing(None, truncated).is_err());
+        assert_eq!(store.stats().records, 0);
+        let trailing = Cursor::new(&data).chain(&b"!"[..]);
+        assert!(store.read_listing(None, trailing).is_err());
+        assert_eq!(store.stats().records, 0);
     }
 
     #[test]

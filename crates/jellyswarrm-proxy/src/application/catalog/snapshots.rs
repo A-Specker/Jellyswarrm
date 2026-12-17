@@ -78,6 +78,8 @@ struct SourceDocument {
 /// Bounded, token/viewer/target-scoped materialized query results. Failed or
 /// incomplete builds are returned to their waiters but never cached.
 pub(crate) struct CatalogSnapshots {
+    /// True from the first accepted request through completion of the pass.
+    pub(super) preload_busy: tokio::sync::watch::Sender<bool>,
     // At most 100 positions per query. Never hold item payloads, credentials
     // or a reference to the source listing after it is evicted.
     home_rows: moka::sync::Cache<(u64, [u8; 32]), Option<HomeWindow>>,
@@ -280,6 +282,7 @@ impl CatalogSnapshots {
     pub(crate) fn new(settings: CatalogCacheSettings) -> Self {
         let store = Arc::<ItemStore>::default();
         Self {
+            preload_busy: tokio::sync::watch::Sender::new(false),
             settings,
             monitors: None,
             home_rows: moka::sync::Cache::new(512),
@@ -452,6 +455,15 @@ impl CatalogSnapshots {
 
     pub(crate) fn caching_enabled(&self) -> bool {
         self.settings.max_bytes > 0
+    }
+
+    /// One worker owns all passes. Keep a request made during startup, but
+    /// never queue an extra pass behind one that is pending or running.
+    pub(crate) fn request_preload(&self) -> bool {
+        self.caching_enabled()
+            && self
+                .preload_busy
+                .send_if_modified(|busy| !std::mem::replace(busy, true))
     }
 
     pub(crate) fn library_revision(&self, server: crate::domain::ids::ServerId) -> u64 {
@@ -1910,10 +1922,10 @@ impl SnapshotRequest {
                     .await?
             }
         };
-        // The indexer uses Views to decide which folders to warm next. Join
-        // its refresh (including one started by a client) in this same pass.
-        // Foreground callers can keep using the previous complete page.
-        if token == Some(SHARED_TOKEN) && freshness.bounded {
+        // The preloader must join stale inventory builds as well as Views.
+        // Otherwise one pass can launch refreshes for many large listings
+        // while walking folders and viewers. Clients still get stale pages.
+        if token == Some(SHARED_TOKEN) {
             drop(refresh);
             let cache = &state.catalog_snapshots;
             let running = cache
@@ -2361,6 +2373,43 @@ mod materialization_tests {
         assert_eq!(page["FutureEnvelope"], 42);
         assert_eq!(page["TotalRecordCount"], 2);
         assert_eq!(hit.report.outcomes()[0].outcome, FetchOutcome::Complete);
+    }
+
+    #[tokio::test]
+    async fn preload_joins_the_refresh_of_an_unbounded_inventory() {
+        use crate::application::catalog::tests::{request, setup};
+
+        let (state, _, sessions, _) = setup().await;
+        let mut inventory = request("/Items?Recursive=true&Limit=1", &sessions);
+        inventory
+            .original_request
+            .headers_mut()
+            .insert("X-Emby-Token", SHARED_TOKEN.parse().unwrap());
+
+        for expected in [42, 43] {
+            let (plan, _) = SnapshotRequest::prepare(
+                &state,
+                &inventory,
+                inventory.catalog_query(),
+                &[],
+                "listing",
+            )
+            .await;
+            assert_eq!(plan.token.as_deref(), Some(SHARED_TOKEN));
+            assert!(plan.is_materialized());
+            let response = plan.serve(&state, async move {
+                tokio::task::yield_now().await;
+                let mut fresh = result(FetchOutcome::Complete);
+                let SnapshotBody::Json(body) = &mut fresh.response else {
+                    unreachable!()
+                };
+                body["FutureEnvelope"] = expected.into();
+                Ok(fresh)
+            });
+            let page = response.await.unwrap().into_json().unwrap();
+            assert_eq!(page["FutureEnvelope"], expected);
+            state.catalog_snapshots.age();
+        }
     }
 
     #[tokio::test]
